@@ -63,7 +63,7 @@ async function canAccessMeeting(req, meeting) {
   if (req.profile?.role === 'admin') return true;
 
   if (isFaculty(req)) {
-    return meeting.faculty_id === req.profile.id;
+    return meeting.faculty_id === req.profile.id || meeting.supervisor_id === req.profile.id;
   }
 
   if (isStudent(req)) {
@@ -73,17 +73,54 @@ async function canAccessMeeting(req, meeting) {
   return false;
 }
 
-async function getStudentProfiles(studentIds) {
-  if (!studentIds.length) return [];
+// Keep IN filters small enough for the database gateway URL limit.
+async function getStudentProfiles(studentIds, { activeOnly = false, fields = profileFields } = {}) {
+  const students = [];
 
-  const { data, error } = await supabaseAdmin
-    .from('profiles')
-    .select(profileFields)
-    .in('id', studentIds)
-    .eq('role', 'student');
+  for (let offset = 0; offset < studentIds.length; offset += 100) {
+    let query = supabaseAdmin
+      .from('profiles')
+      .select(fields)
+      .in('id', studentIds.slice(offset, offset + 100))
+      .eq('role', 'student');
 
-  if (error) throw error;
-  return data ?? [];
+    if (activeOnly) query = query.eq('is_active', true);
+
+    const { data, error } = await query;
+    if (error) throw error;
+    students.push(...(data ?? []));
+  }
+
+  return students;
+}
+
+async function readAllRows(buildQuery) {
+  const rows = [];
+  let cursor;
+
+  while (true) {
+    let query = buildQuery().order('id').limit(500);
+    if (cursor) query = query.gt('id', cursor);
+
+    const { data, error } = await query;
+    if (error) throw error;
+    if (!data?.length) return rows;
+
+    rows.push(...data);
+    cursor = data.at(-1).id;
+  }
+}
+
+async function getMeetingParticipants(meetingIds) {
+  const participants = [];
+  for (let offset = 0; offset < meetingIds.length; offset += 100) {
+    const batch = meetingIds.slice(offset, offset + 100);
+    participants.push(...await readAllRows(() => supabaseAdmin
+      .from('supervision_meeting_participants')
+      .select('*')
+      .in('meeting_id', batch)));
+  }
+  return participants;
 }
 
 async function getStudentProfile(studentId) {
@@ -118,16 +155,202 @@ async function validateMeetingOwnership(meetingId, req) {
 
   if (
     req.profile.role !== 'admin' &&
-    meeting.faculty_id !== req.profile.id
+    meeting.faculty_id !== req.profile.id &&
+    meeting.supervisor_id !== req.profile.id
   ) {
     return {
       valid: false,
       status: 403,
-      message: 'You can only attach notes to your own meetings.',
+      message: 'You can only attach notes to meetings you organize or supervise.',
     };
   }
 
   return { valid: true, meeting };
+}
+
+async function getMeetingStaffNames(meetings) {
+  const ids = [...new Set(meetings.flatMap(({ faculty_id, supervisor_id, coordinator_id, faculty_supervision_id }) => [faculty_id, supervisor_id, coordinator_id, faculty_supervision_id]).filter(Boolean))];
+  const names = new Map();
+
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    const { data, error } = await supabaseAdmin
+      .from('profiles')
+      .select('id, full_name')
+      .in('id', ids.slice(offset, offset + 100));
+
+    if (error) throw error;
+    for (const profile of data ?? []) names.set(profile.id, profile.full_name);
+  }
+
+  return names;
+}
+
+function meetingStaff(meeting, names) {
+  const host_name = names.get(meeting.faculty_id) || null;
+  const getNames = (field, id) => {
+    const manual = meeting[`${field}s`];
+    if (Array.isArray(manual)) return manual;
+    const legacy = meeting[field] || names.get(id);
+    return legacy ? [legacy] : [];
+  };
+
+  const supervisor_names = getNames('supervisor_display_name', meeting.supervisor_id);
+  const coordinator_names = getNames('coordinator_display_name', meeting.coordinator_id);
+  const faculty_supervision_names = getNames('faculty_supervision_display_name', meeting.faculty_supervision_id);
+  return {
+    host_name,
+    supervisor_names,
+    coordinator_names,
+    faculty_supervision_names,
+    supervisor_name: supervisor_names[0] || null,
+    coordinator_name: coordinator_names[0] || null,
+    faculty_supervision_name: faculty_supervision_names[0] || null,
+    mentor_name: supervisor_names[0] || host_name,
+  };
+}
+
+async function isValidSupervisor(id) {
+  if (id === null) return true;
+  if (!isValidId(id)) return false;
+
+  const { data, error } = await supabaseAdmin
+    .from('profiles')
+    .select('id')
+    .eq('id', id)
+    .in('role', facultyRoles)
+    .eq('is_active', true)
+    .maybeSingle();
+
+  if (error) throw error;
+  return Boolean(data);
+}
+
+const supervisionTeamFields = ['supervisor_id', 'coordinator_id', 'faculty_supervision_id'];
+
+const manualTeamNames = {
+  supervisor_display_name: 'supervisor_id',
+  coordinator_display_name: 'coordinator_id',
+  faculty_supervision_display_name: 'faculty_supervision_id',
+};
+
+const manualTeamFields = Object.keys(manualTeamNames).flatMap((field) => [field, `${field}s`]);
+
+function normalizeManualTeamNames(updates) {
+  for (const [field, linkedId] of Object.entries(manualTeamNames)) {
+    const listField = `${field}s`;
+    const hasList = Object.hasOwn(updates, listField);
+    if (!hasList && !Object.hasOwn(updates, field)) {
+      if (Object.hasOwn(updates, linkedId)) {
+        updates[field] = null;
+        updates[listField] = null;
+      }
+      continue;
+    }
+
+    const value = hasList ? updates[listField] : (updates[field] === null ? [] : [updates[field]]);
+    if (!Array.isArray(value) || value.some((name) => typeof name !== 'string' || name.trim().length > 120)) {
+      return false;
+    }
+
+    const nameList = [...new Set(value.map((name) => name.trim()).filter(Boolean))];
+    updates[listField] = nameList;
+    updates[field] = nameList[0] || null;
+    updates[linkedId] = null;
+  }
+
+  return true;
+}
+
+async function hasValidSupervisionTeam(updates) {
+  const ids = [...new Set(supervisionTeamFields
+    .filter((field) => Object.hasOwn(updates, field))
+    .map((field) => updates[field]))];
+  const results = await Promise.all(ids.map(isValidSupervisor));
+  return results.every(Boolean);
+}
+
+async function getDefaultSupervisionTeam(profile) {
+  const { data: previous, error } = await supabaseAdmin
+    .from('supervision_meetings')
+    .select(supervisionTeamFields.join(', '))
+    .eq('faculty_id', profile.id)
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) throw error;
+
+  const previousIds = [...new Set(supervisionTeamFields.map((field) => previous?.[field]).filter(Boolean))];
+  const available = new Set(
+    (await Promise.all(previousIds.map(async (id) => await isValidSupervisor(id) ? id : null))).filter(Boolean),
+  );
+  const recent = (field) => available.has(previous?.[field]) ? previous[field] : null;
+  let coordinator = recent('coordinator_id') || (profile.role === 'coordinator' ? profile.id : null);
+
+  if (!coordinator && profile.department_id) {
+    const { data: candidates, error: lookupError } = await supabaseAdmin
+      .from('profiles')
+      .select('id')
+      .eq('department_id', profile.department_id)
+      .eq('role', 'coordinator')
+      .eq('is_active', true)
+      .limit(2);
+
+    if (lookupError) throw lookupError;
+    if (candidates?.length === 1) coordinator = candidates[0].id;
+  }
+
+  return {
+    supervisor_id: recent('supervisor_id') || profile.id,
+    coordinator_id: coordinator,
+    faculty_supervision_id: recent('faculty_supervision_id') || profile.id,
+  };
+}
+
+router.get(
+  '/eligible-supervisors',
+  requireRole(...facultyRoles),
+  asyncHandler(async (req, res) => {
+    const supervisors = await readAllRows(() => supabaseAdmin
+      .from('profiles')
+      .select('id, full_name, role')
+      .in('role', facultyRoles)
+      .eq('is_active', true));
+
+    supervisors.sort((a, b) => (a.full_name || '').localeCompare(b.full_name || ''));
+    const defaults = await getDefaultSupervisionTeam(req.profile);
+    return res.json({ supervisors, defaults });
+  }),
+);
+
+// The meeting roster exposes only fields required for invitation selection.
+router.get(
+  '/eligible-students',
+  requireRole(...facultyRoles),
+  asyncHandler(async (_req, res) => {
+    const students = await readAllRows(() => supabaseAdmin
+      .from('profiles')
+      .select('id, full_name, registration_number, roll_number, branch, semester')
+      .eq('role', 'student')
+      .eq('is_active', true));
+
+    return res.json({ students });
+  }),
+);
+
+function studentMeetingPreview(meeting, participant) {
+  return {
+    id: meeting.id,
+    title: meeting.title,
+    meeting_date: meeting.meeting_date,
+    start_time: meeting.start_time,
+    end_time: meeting.end_time,
+    meeting_mode: meeting.meeting_mode,
+    status: meeting.status,
+    details_unlocked: participant.response === 'accepted',
+    participants: [{ student_id: participant.student_id, response: participant.response }],
+  };
 }
 
 // GET /supervision/meetings
@@ -164,11 +387,15 @@ router.get(
 
     let query = supabaseAdmin
       .from('supervision_meetings')
-      .select('*')
-      .order('meeting_date', { ascending: true })
-      .order('start_time', { ascending: true });
+      .select('*');
 
-    if (isFaculty(req)) query = query.eq('faculty_id', userId);
+    query = isStudent(req)
+      ? query.order('meeting_date', { ascending: true }).order('start_time', { ascending: true })
+      : query.order('created_at', { ascending: false }).order('id', { ascending: false });
+
+    if (isFaculty(req) && role !== 'admin') {
+      query = query.or(`faculty_id.eq.${userId},supervisor_id.eq.${userId}`);
+    }
     if (meetingIds) query = query.in('id', meetingIds);
     if (status) query = query.eq('status', status);
     if (from) query = query.gte('meeting_date', from);
@@ -178,16 +405,20 @@ router.get(
     if (error) throw error;
 
     const ids = (meetings ?? []).map((meeting) => meeting.id);
-    let participants = [];
+    const participants = await getMeetingParticipants(ids);
+    const staffNames = await getMeetingStaffNames(meetings ?? []);
+    if (isStudent(req)) {
+      const ownInvitations = new Map(participants
+        .filter((item) => item.student_id === userId)
+        .map((item) => [item.meeting_id, item]));
 
-    if (ids.length) {
-      const { data, error: participantsError } = await supabaseAdmin
-        .from('supervision_meeting_participants')
-        .select('*')
-        .in('meeting_id', ids);
-
-      if (participantsError) throw participantsError;
-      participants = data ?? [];
+      const invitedMeetings = (meetings ?? []).filter((meeting) => ownInvitations.has(meeting.id));
+      return res.set('Cache-Control', 'private, no-store').json({
+        meetings: invitedMeetings.map((meeting) => ({
+          ...studentMeetingPreview(meeting, ownInvitations.get(meeting.id)),
+          ...meetingStaff(meeting, staffNames),
+        })),
+      });
     }
 
     const studentIds = [
@@ -202,6 +433,7 @@ router.get(
     return res.json({
       meetings: (meetings ?? []).map((meeting) => ({
         ...meeting,
+        ...meetingStaff(meeting, staffNames),
         participants: participants
           .filter((item) => item.meeting_id === meeting.id)
           .map((item) => ({
@@ -280,21 +512,29 @@ router.post(
       return fail(res, 400, 'student_ids must be an array.');
     }
 
+    const explicitTeam = Object.fromEntries([...supervisionTeamFields, ...manualTeamFields]
+      .filter((field) => Object.hasOwn(req.body ?? {}, field))
+      .map((field) => [field, req.body[field]]));
+
+    if (!normalizeManualTeamNames(explicitTeam)) {
+      return fail(res, 400, 'Enter a name of up to 120 characters for each supervision role.', 'INVALID_TEAM_NAME');
+    }
+    if (!(await hasValidSupervisionTeam(explicitTeam))) {
+      return fail(res, 400, 'Choose active faculty for the supervision team.', 'INVALID_SUPERVISOR');
+    }
+
+    const defaults = supervisionTeamFields.every((field) => Object.hasOwn(explicitTeam, field))
+      ? {}
+      : await getDefaultSupervisionTeam(req.profile);
+    const team = { ...defaults, ...explicitTeam };
+
     const uniqueStudentIds = [...new Set(student_ids)];
 
     if (uniqueStudentIds.some((id) => !isValidId(id))) {
       return fail(res, 400, 'One or more student IDs are invalid.');
     }
 
-    if (uniqueStudentIds.length > 100) {
-      return fail(
-        res,
-        400,
-        'You can invite up to 100 students per meeting.',
-      );
-    }
-
-    const students = await getStudentProfiles(uniqueStudentIds);
+    const students = await getStudentProfiles(uniqueStudentIds, { activeOnly: true });
 
     if (students.length !== uniqueStudentIds.length) {
       return fail(
@@ -308,6 +548,7 @@ router.post(
       .from('supervision_meetings')
       .insert({
         faculty_id: req.profile.id,
+        ...team,
         title: title.trim(),
         agenda:
           typeof agenda === 'string' ? agenda.trim() || null : null,
@@ -349,7 +590,24 @@ router.post(
       }
     }
 
-    return res.status(201).json({ meeting });
+    let notification_warning = false;
+    if (uniqueStudentIds.length) {
+      const { error: notificationError } = await supabaseAdmin.from('notifications').insert(
+        uniqueStudentIds.map((recipient_id) => ({
+          recipient_id,
+          type: 'supervision_meeting',
+          title: 'Supervision meeting invitation',
+          message: meeting.title,
+          metadata: { meeting_id: meeting.id },
+        })),
+      );
+      if (notificationError) {
+        notification_warning = true;
+        console.error('[supervision:invite]', notificationError);
+      }
+    }
+
+    return res.status(201).json({ meeting, notification_warning });
   }),
 );
 
@@ -363,35 +621,59 @@ router.get(
       return fail(res, 404, 'Meeting not found.');
     }
 
-    if (!(await canAccessMeeting(req, meeting))) {
-      return fail(
-        res,
-        403,
-        'You cannot access this meeting.',
-        'FORBIDDEN',
-      );
+    const studentViewer = isStudent(req);
+    let invitation;
+    if (studentViewer) {
+      const { data, error } = await supabaseAdmin
+        .from('supervision_meeting_participants')
+        .select('student_id, response')
+        .eq('meeting_id', meeting.id)
+        .eq('student_id', req.profile.id)
+        .maybeSingle();
+
+      if (error) throw error;
+      invitation = data;
+      if (!invitation) return fail(res, 403, 'You cannot access this meeting.', 'FORBIDDEN');
+      res.set('Cache-Control', 'private, no-store');
+      if (invitation.response !== 'accepted') {
+        const staff = meetingStaff(meeting, await getMeetingStaffNames([meeting]));
+        return res.json({ meeting: { ...studentMeetingPreview(meeting, invitation), ...staff } });
+      }
+    } else if (!(await canAccessMeeting(req, meeting))) {
+      return fail(res, 403, 'You cannot access this meeting.', 'FORBIDDEN');
     }
 
-    const { data: participants, error } = await supabaseAdmin
-      .from('supervision_meeting_participants')
-      .select('*')
-      .eq('meeting_id', meeting.id);
-
-    if (error) throw error;
+    const [participants, staffNames] = await Promise.all([
+      getMeetingParticipants([meeting.id]),
+      getMeetingStaffNames([meeting]),
+    ]);
+    const staff = meetingStaff(meeting, staffNames);
+    if (studentViewer) {
+      const current = participants.find((item) => item.student_id === req.profile.id);
+      if (!current) return fail(res, 403, 'You cannot access this meeting.', 'FORBIDDEN');
+      if (current.response !== 'accepted') {
+        return res.json({ meeting: { ...studentMeetingPreview(meeting, current), ...staff } });
+      }
+    }
 
     const students = await getStudentProfiles(
-      (participants ?? []).map((item) => item.student_id),
+      [...new Set(participants.map((item) => item.student_id))],
+      studentViewer ? { fields: 'id, full_name, registration_number, avatar_url' } : undefined,
     );
 
-    const studentMap = new Map(
-      students.map((student) => [student.id, student]),
-    );
-
+    const studentMap = new Map(students.map((student) => [student.id, student]));
     return res.json({
       meeting: {
         ...meeting,
-        participants: (participants ?? []).map((item) => ({
-          ...item,
+        ...staff,
+        ...(studentViewer && { details_unlocked: true }),
+        participants: participants.map((item) => ({
+          ...(studentViewer
+            ? {
+                student_id: item.student_id,
+                ...(item.student_id === req.profile.id && { response: item.response }),
+              }
+            : item),
           student: studentMap.get(item.student_id) ?? null,
         })),
       },
@@ -432,6 +714,8 @@ router.patch(
       'meeting_link',
       'location',
       'status',
+      ...supervisionTeamFields,
+      ...manualTeamFields,
     ];
 
     const updates = {};
@@ -440,6 +724,13 @@ router.patch(
       if (Object.hasOwn(req.body ?? {}, key)) {
         updates[key] = req.body[key];
       }
+    }
+
+    if (!normalizeManualTeamNames(updates)) {
+      return fail(res, 400, 'Enter a name of up to 120 characters for each supervision role.', 'INVALID_TEAM_NAME');
+    }
+    if (!(await hasValidSupervisionTeam(updates))) {
+      return fail(res, 400, 'Choose active faculty for the supervision team.', 'INVALID_SUPERVISOR');
     }
 
     if (updates.title !== undefined) {
@@ -519,6 +810,27 @@ router.delete(
       );
     }
 
+    if (req.query.permanent === 'true') {
+      const { data: notes, error: notesError } = await supabaseAdmin
+        .from('supervision_notes')
+        .select('id')
+        .eq('meeting_id', meeting.id)
+        .limit(1);
+
+      if (notesError) throw notesError;
+      if (notes?.length) {
+        return fail(res, 409, 'This meeting has linked supervision notes. Cancel it to keep those notes.', 'MEETING_HAS_NOTES');
+      }
+
+      const { error } = await supabaseAdmin
+        .from('supervision_meetings')
+        .delete()
+        .eq('id', meeting.id);
+
+      if (error) throw error;
+      return res.json({ deleted: true });
+    }
+
     const { data, error } = await supabaseAdmin
       .from('supervision_meetings')
       .update({
@@ -563,17 +875,36 @@ router.post(
       );
     }
 
-    const { data, error } = await supabaseAdmin
+    let update = supabaseAdmin
       .from('supervision_meeting_participants')
       .update({ response })
       .eq('meeting_id', meeting.id)
-      .eq('student_id', req.profile.id)
-      .select('*')
-      .maybeSingle();
+      .eq('student_id', req.profile.id);
+
+    if (response === 'accepted') {
+      // Guard the write itself so a concurrent decline cannot be overwritten.
+      update = update.or('response.is.null,response.neq.declined');
+    }
+
+    const { data, error } = await update.select('*').maybeSingle();
 
     if (error) throw error;
 
     if (!data) {
+      if (response === 'accepted') {
+        const { data: invitation, error: lookupError } = await supabaseAdmin
+          .from('supervision_meeting_participants')
+          .select('response')
+          .eq('meeting_id', meeting.id)
+          .eq('student_id', req.profile.id)
+          .maybeSingle();
+
+        if (lookupError) throw lookupError;
+        if (invitation?.response === 'declined') {
+          return fail(res, 409, 'This invitation was declined and cannot be accepted again.', 'INVITATION_DECLINED');
+        }
+      }
+
       return fail(
         res,
         403,

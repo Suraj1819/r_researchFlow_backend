@@ -119,6 +119,10 @@ export async function getProjectById(projectId, userId) {
 
   if (error || !project) throw AppError(404, 'NOT_FOUND', 'Project not found');
 
+  if (project.visibility === 'private' && project.created_by !== userId) {
+    throw AppError(403, 'FORBIDDEN', 'This project is private');
+  }
+
   const isMember =
     project.created_by === userId ||
     (project.members || []).some((m) => m.student_id === userId && m.membership_status === 'active');
@@ -183,7 +187,9 @@ export async function listMyProjects(userId) {
     throw AppError(500, 'QUERY_FAILED', 'Failed to load projects');
   }
 
-  const projects = data || [];
+  const projects = (data || []).filter(
+    (project) => project.visibility !== 'private' || project.created_by === userId,
+  );
 
   if (projects.length === 0) return [];
 
@@ -229,8 +235,15 @@ export async function updateProject(projectId, userId, payload) {
     .maybeSingle();
   if (!membership) throw AppError(403, 'FORBIDDEN', 'Not a project member');
 
-  const { data: project } = await supabaseAdmin.from('projects').select('id, status').eq('id', projectId).single();
+  const { data: project } = await supabaseAdmin.from('projects').select('id, status, visibility, created_by').eq('id', projectId).single();
   if (!project) throw AppError(404, 'NOT_FOUND', 'Project not found');
+  if (project.created_by !== userId &&
+      (project.visibility === 'private' || payload.visibility === 'private')) {
+    throw AppError(403, 'FORBIDDEN', 'Only the creator can manage a private project');
+  }
+  if (project.status === 'personal' && ['faculty', 'public'].includes(payload.visibility)) {
+    throw AppError(400, 'INVALID_VISIBILITY', 'Finalized projects must stay private or team only');
+  }
 
   if (payload.start_date && payload.target_end_date) {
     if (new Date(payload.target_end_date) < new Date(payload.start_date)) {
@@ -248,6 +261,56 @@ export async function updateProject(projectId, userId, payload) {
     .single();
   if (upErr) throw AppError(500, 'UPDATE_FAILED', 'Failed to update project');
   return updated;
+}
+
+export async function finalizeProject(projectId, userId) {
+  const { data: project, error } = await supabaseAdmin
+    .from('projects')
+    .select('*')
+    .eq('id', projectId)
+    .eq('created_by', userId)
+    .maybeSingle();
+
+  if (error) throw AppError(500, 'QUERY_FAILED', 'Could not load the project');
+  if (!project) throw AppError(404, 'NOT_FOUND', 'Project not found');
+  if (!['private', 'team'].includes(project.visibility)) {
+    throw AppError(400, 'INVALID_VISIBILITY', 'Choose Private or Team only before finalizing');
+  }
+  if (project.status === 'personal') return project;
+  if (!['draft', 'awaiting_members'].includes(project.status)) {
+    throw AppError(409, 'INVALID_STATE', 'Only drafts and projects awaiting members can be finalized');
+  }
+
+  const { data: finalized, error: updateError } = await supabaseAdmin
+    .from('projects')
+    .update({ status: 'personal', updated_at: new Date().toISOString() })
+    .eq('id', projectId)
+    .eq('created_by', userId)
+    .eq('status', project.status)
+    .eq('visibility', project.visibility)
+    .select()
+    .maybeSingle();
+
+  if (updateError) throw AppError(500, 'FINALIZE_FAILED', 'Could not save the finalized project');
+  if (!finalized) throw AppError(409, 'CONFLICT', 'The project changed. Refresh and try again.');
+  return finalized;
+}
+
+async function canJoinFinalizedTeamProject(projectId, userId) {
+  const { data: invitation, error } = await supabaseAdmin
+    .from('project_invitations')
+    .select('status, expires_at')
+    .eq('project_id', projectId)
+    .eq('invitee_id', userId)
+    .in('status', ['pending', 'accepted'])
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) throw AppError(500, 'QUERY_FAILED', 'Could not check the team invitation');
+  return invitation?.status === 'accepted' ||
+    (invitation?.status === 'pending' &&
+      new Date(invitation.expires_at) > new Date());
 }
 
 export async function saveRoster(projectId, userId, members) {
@@ -315,10 +378,15 @@ export async function joinByProjectCode(userId, projectCode) {
 
   const { data: project } = await supabaseAdmin
     .from('projects')
-    .select('id, project_code, title, ownership_mode, status, created_by')
-    .ilike('project_code', code)
+    .select('id, project_code, title, ownership_mode, status, visibility, created_by')
+    .eq('project_code', code)
     .maybeSingle();
   if (!project) throw AppError(404, 'NOT_FOUND', 'No project found with that Project ID');
+  if (project.created_by === userId) return { project, already_member: true };
+  if (project.visibility === 'private' || project.ownership_mode === 'solo') {
+    throw AppError(404, 'NOT_FOUND', 'No project found with that Project ID');
+  }
+
 
   const { data: existing } = await supabaseAdmin
     .from('project_members')
@@ -327,6 +395,10 @@ export async function joinByProjectCode(userId, projectCode) {
     .eq('student_id', userId)
     .maybeSingle();
   if (existing?.membership_status === 'active') return { project, already_member: true };
+  if (project.status === 'personal' && !(await canJoinFinalizedTeamProject(project.id, userId))) {
+    throw AppError(404, 'NOT_FOUND', 'No project found with that Project ID');
+  }
+
 
   const { count } = await supabaseAdmin
     .from('project_members')
@@ -445,6 +517,10 @@ export async function submitProject(projectId, userId) {
     .eq('membership_status', 'active')
     .single();
   if (!membership) throw AppError(403, 'FORBIDDEN', 'Not a project member');
+
+  if (project.visibility === 'private') {
+    throw AppError(400, 'INVALID_VISIBILITY', 'Choose Faculty visibility before submitting');
+  }
 
   if (!['draft', 'awaiting_members', 'changes_requested'].includes(project.status)) {
     throw AppError(400, 'INVALID_STATE', 'Project is not in a submittable state');
@@ -627,7 +703,7 @@ export async function deleteProject(projectId, userId) {
   return { success: true };
 }
 
-export async function lookupProjectByCode(projectCode) {
+export async function lookupProjectByCode(projectCode, userId) {
   const code = (projectCode || '').trim().toUpperCase();
 
   if (!code) {
@@ -685,7 +761,7 @@ export async function lookupProjectByCode(projectCode) {
         sort_order
       )
     `)
-    .ilike('project_code', code)
+    .eq('project_code', code)
     .maybeSingle();
 
   if (error) {
@@ -703,6 +779,13 @@ export async function lookupProjectByCode(projectCode) {
       if (b.team_role === 'leader') return 1;
       return 0;
     });
+
+  if (project.created_by !== userId) {
+    if (project.visibility === 'private' || project.ownership_mode === 'solo') return null;
+    const isMember = activeMembers.some((member) => member.student_id === userId);
+    if (project.status === 'personal' && !isMember &&
+        !(await canJoinFinalizedTeamProject(project.id, userId))) return null;
+  }
 
   // Keep the saved roster too, since some teammates may not have joined yet.
   const roster = (project.roster || [])

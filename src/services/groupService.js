@@ -49,7 +49,7 @@ async function getGroupForManagement(groupId, userId, profile) {
 async function getStudentSubmission(groupId, userId) {
   const { data, error } = await supabaseAdmin
     .from('group_submissions')
-    .select('*')
+    .select('*, group_submission_reviews(*)')
     .eq('group_id', groupId)
     .eq('student_id', userId)
     .maybeSingle();
@@ -64,7 +64,7 @@ async function getStudentSubmission(groupId, userId) {
     throw AppError(500, 'QUERY_FAILED', error.message);
   }
 
-  return data;
+  return data ? withCurrentSubmissionReview(data) : null;
 }
 
 function assertSubmissionEditable(submission) {
@@ -72,7 +72,11 @@ function assertSubmissionEditable(submission) {
     throw AppError(404, 'NOT_FOUND', 'Submission not found');
   }
 
-  if (submission.status !== 'submitted') return;
+  if (submission.faculty_review?.decision === 'approved') {
+    throw AppError(409, 'ALREADY_ACCEPTED', 'Faculty has already accepted this submission.');
+  }
+
+  if (submission.status !== 'submitted' || submission.faculty_review?.decision === 'rejected') return;
 
   if (submission.resubmission_status === 'approved') return;
 
@@ -191,7 +195,68 @@ export async function listGroups(profile, userId) {
 
   if (error) throw AppError(500, 'QUERY_FAILED', error.message);
 
-  return data || [];
+  if (isStaff) return data || [];
+  const visibleGroups = data || [];
+  if (!visibleGroups.length) return visibleGroups;
+
+  const { data: links, error: linkError } = await supabaseAdmin
+    .from('group_submission_team')
+    .select('group_id, submission:group_submissions(status, project_title, submitted_at, approval_requested_at, group_submission_reviews(decision, submitted_at))')
+    .eq('student_id', userId)
+    .in('group_id', visibleGroups.map((group) => group.id));
+  if (linkError) throw AppError(500, 'QUERY_FAILED', linkError.message);
+  const submissionsByGroup = new Map((links || []).map(({ group_id, submission }) =>
+    [group_id, submission && withCurrentSubmissionReview(submission)]
+  ));
+  return visibleGroups.map((group) => {
+    const submission = submissionsByGroup.get(group.id);
+    return {
+      ...group,
+      submission_status: submission?.faculty_review?.decision ||
+        (submission?.approval_requested_at ? 'approval_requested' : submission?.status) || null,
+      submission_project_title: submission?.project_title || null,
+    };
+  });
+}
+
+function withCurrentSubmissionReview({ group_submission_reviews: reviews, ...submission }) {
+  return {
+    ...submission,
+    faculty_review: reviews?.find((review) => review.submitted_at === submission.submitted_at) ?? null,
+  };
+}
+
+export async function reviewGroupSubmission(groupId, submissionId, userId, profile, payload) {
+  await getGroupForManagement(groupId, userId, profile);
+  const { data, error } = await supabaseAdmin.rpc('review_group_submission', {
+    p_group_id: groupId,
+    p_submission_id: submissionId,
+    p_reviewer_id: userId,
+    p_submitted_at: payload.submitted_at,
+    p_decision: payload.decision,
+    p_feedback: payload.feedback,
+  });
+
+  if (!error) return data;
+  if (error.code === '23505') {
+    throw AppError(409, 'ALREADY_REVIEWED', 'This submission has already been reviewed.');
+  }
+  if (error.code === 'P0001') throw AppError(409, 'SUBMISSION_CHANGED', error.message);
+  if (error.code === 'P0002') throw AppError(404, 'NOT_FOUND', error.message);
+  if (error.code === '42501') throw AppError(403, 'FORBIDDEN', error.message);
+  console.error('[reviewGroupSubmission]', error);
+  throw AppError(500, 'REVIEW_FAILED', 'Could not save the review. Please try again.');
+}
+
+export async function requestGroupSubmissionApproval(groupId, userId) {
+  const { data, error } = await supabaseAdmin.rpc('request_group_submission_approval', {
+    p_group_id: groupId,
+    p_student_id: userId,
+  });
+  if (error?.code === 'P0002') throw AppError(404, 'SUBMISSION_NOT_FOUND', error.message);
+  if (error?.code === 'P0001') throw AppError(409, 'ALREADY_REVIEWED', error.message);
+  if (error) throw AppError(500, 'APPROVAL_REQUEST_FAILED', 'Unable to send the approval request');
+  return { approval_requested_at: data };
 }
 
 export async function getGroup(groupId, userId, profile) {
@@ -226,6 +291,7 @@ export async function getGroup(groupId, userId, profile) {
       .from('group_submissions')
       .select(`
         *,
+        group_submission_reviews(*),
         student:profiles!group_submissions_student_id_fkey(
           id,
           full_name,
@@ -244,13 +310,29 @@ export async function getGroup(groupId, userId, profile) {
     return {
       group,
       joined: Boolean(membership),
-      submissions: submissions || [],
+      submissions: (submissions || []).map(withCurrentSubmissionReview),
+    };
+  }
+
+  const { data: teamLink, error: teamError } = await supabaseAdmin
+    .from('group_submission_team')
+    .select('submission:group_submissions(*, group_submission_reviews(*))')
+    .eq('group_id', groupId)
+    .eq('student_id', userId)
+    .maybeSingle();
+  if (teamError) throw AppError(500, 'QUERY_FAILED', teamError.message);
+  if (teamLink?.submission) {
+    return {
+      group,
+      joined: true,
+      submission: withCurrentSubmissionReview(teamLink.submission),
+      team_read_only: teamLink.submission.student_id !== userId,
     };
   }
 
   const { data: submission, error: submissionError } = await supabaseAdmin
     .from('group_submissions')
-    .select('*')
+    .select('*, group_submission_reviews(*)')
     .eq('group_id', groupId)
     .eq('student_id', userId)
     .maybeSingle();
@@ -262,7 +344,7 @@ export async function getGroup(groupId, userId, profile) {
   return {
     group,
     joined: Boolean(membership),
-    submission: submission || null,
+    submission: submission ? withCurrentSubmissionReview(submission) : null,
   };
 }
 
@@ -376,7 +458,7 @@ export async function deleteGroup(groupId, userId, profile) {
     await supabaseAdmin
       .from('notifications')
       .select('id, metadata')
-      .eq('type', 'submission_group');
+      .in('type', ['submission_group', 'group_submission_review']);
 
   if (notificationLookupError) {
     throw AppError(500, 'DELETE_FAILED', notificationLookupError.message);
@@ -504,9 +586,10 @@ export async function saveSubmission(groupId, userId, payload) {
 
   if (payload.submit) {
     updates.status = 'submitted';
+    updates.approval_requested_at = null;
     updates.submitted_at = new Date().toISOString();
 
-    if (submission.resubmission_status === 'approved') {
+    if (submission.resubmission_status === 'approved' || submission.faculty_review?.decision === 'rejected') {
       updates.resubmission_status = 'none';
       updates.resubmission_reason = null;
       updates.resubmission_requested_at = null;
@@ -522,13 +605,23 @@ export async function saveSubmission(groupId, userId, payload) {
     .eq('id', submission.id);
 
   if (submission.status === 'submitted') {
-    query = query.eq('resubmission_status', 'approved');
+    query = query.eq('status', 'submitted');
+    query = submission.submitted_at
+      ? query.eq('submitted_at', submission.submitted_at)
+      : query.is('submitted_at', null);
+    if (submission.faculty_review?.decision !== 'rejected') {
+      query = query.eq('resubmission_status', 'approved');
+    }
   } else {
     query = query.eq('status', 'draft');
   }
 
   const { data, error } = await query.select().maybeSingle();
 
+  if (error?.code === '23505') {
+    throw AppError(409, 'TEAM_ALREADY_SUBMITTED', 'A team member already belongs to a submitted project in this group.');
+  }
+  if (error?.code === '22023') throw AppError(400, 'INVALID_TEAM_MEMBER', error.message);
   if (error) throw AppError(500, 'UPDATE_FAILED', error.message);
 
   if (!data) {
@@ -705,6 +798,13 @@ export async function requestResubmission(groupId, userId, reason) {
     throw AppError(404, 'NOT_FOUND', 'Submission not found');
   }
 
+  if (submission.faculty_review?.decision === 'approved') {
+    throw AppError(409, 'ALREADY_ACCEPTED', 'Faculty has already accepted this submission.');
+  }
+  if (submission.faculty_review?.decision === 'rejected') {
+    throw AppError(409, 'ALREADY_EDITABLE', 'Edit and resubmit this rejected project directly.');
+  }
+
   if (submission.status !== 'submitted') {
     throw AppError(
       409,
@@ -846,7 +946,7 @@ export async function deletePpt(groupId, submissionId, userId, profile) {
 
   const { data: submission, error: lookupError } = await supabaseAdmin
     .from('group_submissions')
-    .select('*')
+    .select('*, group_submission_reviews(*)')
     .eq('id', submissionId)
     .eq('group_id', groupId)
     .maybeSingle();
@@ -887,7 +987,7 @@ export async function deletePpt(groupId, submissionId, userId, profile) {
       throw AppError(403, 'FORBIDDEN', 'Join the group first');
     }
 
-    assertSubmissionEditable(submission);
+    assertSubmissionEditable(withCurrentSubmissionReview(submission));
   }
 
   if (!submission.ppt_path) {

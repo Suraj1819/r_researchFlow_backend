@@ -289,6 +289,25 @@ router.post(
   })
 );
 
+const submissionReviewSchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  feedback: z.string().trim().min(1).max(2000),
+  submitted_at: z.string().datetime({ offset: true }),
+});
+
+router.post(
+  '/:id/submissions/:submissionId/review',
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const { userId, profile } = requireIdentity(req);
+    const groupId = validateId(req.params.id, 'group ID');
+    const submissionId = validateId(req.params.submissionId, 'submission ID');
+    const payload = parseBody(submissionReviewSchema, req.body);
+    const review = await groupService.reviewGroupSubmission(groupId, submissionId, userId, profile, payload);
+    res.json({ review });
+  })
+);
+
 // Faculty reviews a pending resubmission request
 router.post(
   '/:id/submissions/:submissionId/resubmission-review',

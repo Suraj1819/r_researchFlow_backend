@@ -22,6 +22,7 @@ export const stageEnum = z.enum([
 export const visibilityEnum = z.enum(['private', 'team', 'faculty', 'public']);
 export const statusEnum = z.enum([
   'draft',
+  'personal',
   'awaiting_members',
   'submitted',
   'under_review',

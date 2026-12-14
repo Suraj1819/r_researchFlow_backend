@@ -1,5 +1,6 @@
 
 import { Router } from 'express';
+import { z } from 'zod';
 import { requireAuth } from '../middleware/auth.js';
 import * as invitationService from '../services/invitationService.js';
 
@@ -49,6 +50,35 @@ router.get('/', requireAuth, async (req, res, next) => {
       await invitationService.listMyInvitations(userId);
 
     return res.status(200).json({ invitations });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/v1/invitations/clear-inbox
+router.post('/clear-inbox', requireAuth, async (req, res, next) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) throw createError('Authentication is required.', 401);
+
+    const clearedCount = await invitationService.clearMyInvitationInbox(userId);
+    return res.json({ cleared_count: clearedCount });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+const invitationIdSchema = z.string().uuid();
+
+// DELETE /api/v1/invitations/:id/inbox
+router.delete('/:id/inbox', requireAuth, async (req, res, next) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) throw createError('Authentication is required.', 401);
+
+    const invitationId = invitationIdSchema.parse(req.params.id);
+    const clearedCount = await invitationService.clearMyInvitationInbox(userId, invitationId);
+    return res.json({ cleared_count: clearedCount });
   } catch (err) {
     return next(err);
   }

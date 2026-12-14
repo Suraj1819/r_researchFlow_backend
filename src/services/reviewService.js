@@ -11,6 +11,8 @@ const REVIEWABLE_STATUSES = [
   'changes_requested',
 ];
 
+const DASHBOARD_STATUSES = [...REVIEWABLE_STATUSES, 'approved', 'rejected'];
+
 function assertFaculty(profile) {
   if (!profile || !FACULTY_ROLES.includes(profile.role)) {
     throw AppError(403, 'FORBIDDEN', 'Faculty access required');
@@ -49,37 +51,80 @@ async function getProjectForReview(projectId) {
 export async function getReviewQueue(profile, { status, reviewerId } = {}) {
   assertFaculty(profile);
 
-  if (status && !REVIEWABLE_STATUSES.includes(status)) {
+  if (status && status !== 'all' && !DASHBOARD_STATUSES.includes(status)) {
     throw AppError(400, 'VALIDATION_ERROR', 'Invalid review queue status');
   }
 
-  let query = supabaseAdmin
-    .from('projects')
-    .select(`
-      id,
-      project_code,
-      title,
-      short_description,
-      project_type,
-      status,
-      submitted_at,
-      current_revision,
-      created_by,
-      creator:profiles!projects_created_by_fkey(id, full_name),
-      category:project_categories(id, name)
-    `)
-    .in('status', status ? [status] : REVIEWABLE_STATUSES)
-    .order('submitted_at', { ascending: true });
+  const includeDecisions = status === 'all';
+  const statuses = includeDecisions
+    ? DASHBOARD_STATUSES
+    : status ? [status] : REVIEWABLE_STATUSES;
 
-  if (reviewerId) {
-    query = query.neq('created_by', reviewerId);
+  function buildQuery() {
+    let query = supabaseAdmin
+      .from('projects')
+      .select(`
+        id,
+        project_code,
+        title,
+        short_description,
+        project_type,
+        status,
+        submitted_at,
+        updated_at,
+        current_revision,
+        created_by,
+        creator:profiles!projects_created_by_fkey(id, full_name),
+        category:project_categories(id, name)${includeDecisions ? `,
+        latest_reviews:project_reviews(id, revision, decision, overall_comment, created_at)` : ''}
+      `)
+      .in('status', statuses);
+
+    if (reviewerId) {
+      query = query.neq('created_by', reviewerId);
+    }
+
+    return includeDecisions
+      ? query.order('id', { ascending: true })
+        .order('created_at', { referencedTable: 'latest_reviews', ascending: false })
+        .order('id', { referencedTable: 'latest_reviews', ascending: false })
+        .limit(1, { referencedTable: 'latest_reviews' })
+      : query.order('submitted_at', { ascending: true });
   }
 
-  const { data, error } = await query;
+  if (!includeDecisions) {
+    const { data, error } = await buildQuery();
+    throwQueryError(error, 'QUERY_FAILED', 'Failed to load review queue');
+    return data || [];
+  }
 
-  throwQueryError(error, 'QUERY_FAILED', 'Failed to load review queue');
+  const projects = [];
+  const pageSize = 500;
+  let lastId;
 
-  return data || [];
+  while (true) {
+    let query = buildQuery().limit(pageSize);
+    if (lastId) query = query.gt('id', lastId);
+
+    const { data, error } = await query;
+    throwQueryError(error, 'QUERY_FAILED', 'Failed to load review queue');
+    if (!data?.length) break;
+
+    for (const { latest_reviews, ...project } of data) {
+      const review = latest_reviews?.[0];
+      if (project.status === 'rejected' && review?.decision === 'rejected'
+        && review.revision === (project.current_revision || 1)) {
+        project.latest_rejection = { overall_comment: review.overall_comment, created_at: review.created_at };
+      }
+      projects.push(project);
+    }
+    lastId = data[data.length - 1].id;
+  }
+
+  return projects.sort((a, b) =>
+    (Date.parse(b.updated_at || b.submitted_at) || 0) -
+    (Date.parse(a.updated_at || a.submitted_at) || 0),
+  );
 }
 
 export async function getProjectReviews(projectId, userId, profile) {
@@ -654,8 +699,9 @@ export async function getCoordinatorStats(profile) {
       updated_at,
       created_at,
       creator:profiles!projects_created_by_fkey(id, full_name),
-      category:project_categories(id, name)
-    `)
+      category:project_categories(id, name)${includeDecisions ? `,
+        latest_reviews:project_reviews(id, revision, decision, overall_comment, created_at)` : ''}
+      `)
     .order('updated_at', { ascending: false })
     .limit(12);
 

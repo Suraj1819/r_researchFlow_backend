@@ -7,6 +7,18 @@ async function assertProjectMember(
   userId,
   { leaderOnly = false, allowFaculty = false } = {},
 ) {
+  const { data: project, error: projectError } = await supabaseAdmin
+    .from('projects')
+    .select('visibility, created_by')
+    .eq('id', projectId)
+    .maybeSingle();
+
+  if (projectError) throw AppError(500, 'QUERY_FAILED', 'Failed to verify project visibility');
+  if (!project) throw AppError(404, 'NOT_FOUND', 'Project not found');
+  if (project.visibility === 'private' && project.created_by !== userId) {
+    throw AppError(403, 'FORBIDDEN', 'This project is private');
+  }
+
   const { data: membership, error } = await supabaseAdmin
     .from('project_members')
     .select('team_role, membership_status')
@@ -773,6 +785,22 @@ export async function createLink(projectId, userId, payload) {
 }
 
 // ─── My tasks ──────────────────────────────────────────────
+
+export async function deleteMyTasks(userId, taskIds) {
+  const { count, error } = await supabaseAdmin
+    .from('tasks')
+    .delete({ count: 'exact' })
+    .eq('assigned_to', userId)
+    .eq('created_by', userId)
+    .in('id', taskIds);
+
+  if (error) {
+    console.error('[deleteMyTasks]', error);
+    throw AppError(500, 'DELETE_FAILED', 'Could not delete your tasks');
+  }
+
+  return count ?? 0;
+}
 
 export async function listMyTasks(userId) {
   const { data, error } = await supabaseAdmin

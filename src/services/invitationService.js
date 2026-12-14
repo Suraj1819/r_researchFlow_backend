@@ -126,7 +126,7 @@ for (const notification of notifications || []) {
 async function getTeamProject(projectId) {
   const { data: project, error } = await supabaseAdmin
     .from('projects')
-    .select('id, title, status, ownership_mode, created_by')
+    .select('id, title, status, ownership_mode, visibility, created_by')
     .eq('id', projectId)
     .maybeSingle();
 
@@ -138,6 +138,10 @@ async function getTeamProject(projectId) {
       404,
       'PROJECT_NOT_FOUND',
     );
+  }
+
+  if (project.visibility === 'private') {
+    throw createError('Invitations are unavailable for private projects.', 403, 'PRIVATE_PROJECT');
   }
 
   if (project.ownership_mode !== 'team') {
@@ -202,22 +206,31 @@ async function resolveInvitee({
       throw createError('Registration number cannot be empty.');
     }
 
-    const { data, error } = await supabaseAdmin
+    const activeStudents = () => supabaseAdmin
       .from('profiles')
       .select('id, full_name, registration_number, role, is_active')
-      .eq('registration_number', regNo)
       .eq('role', 'student')
-      .eq('is_active', true)
-      .maybeSingle();
+      .eq('is_active', true);
 
-    throwDatabaseError(
-      error,
-      'Unable to verify the registration number.',
-    );
+    const exact = await activeStudents().eq('registration_number', regNo).maybeSingle();
+    throwDatabaseError(exact.error, 'Unable to verify the registration number.');
+    let data = exact.data;
+
+    // PostgREST also treats '*' as a LIKE wildcard.
+    if (!data && !regNo.includes('*')) {
+      const literal = regNo.replace(/[\\%_]/g, '\\$&');
+      const folded = await activeStudents().ilike('registration_number', literal).limit(2);
+      throwDatabaseError(folded.error, 'Unable to verify the registration number.');
+
+      if (folded.data?.length > 1) {
+        throw createError('Enter the registration number exactly as it appears on the student profile.', 409, 'AMBIGUOUS_REGISTRATION');
+      }
+      data = folded.data?.[0];
+    }
 
     if (!data) {
       throw createError(
-        'No active student was found with that exact registration number.',
+        'No active student has this registration number. Check the number saved on their profile.',
         404,
         'STUDENT_NOT_FOUND',
       );
@@ -493,6 +506,7 @@ export async function createInvitation(
     message: String(message || '').trim() || null,
     expires_at: getExpiryDate(),
     responded_at: null,
+    inbox_hidden_at: null,
     updated_at: now,
   };
 
@@ -600,6 +614,7 @@ export async function respondToInvitation(
         title,
         status,
         ownership_mode,
+        visibility,
         created_by
       )
     `)
@@ -662,7 +677,10 @@ export async function respondToInvitation(
 
   const now = new Date().toISOString();
 
-   if (accept) {
+  if (accept) {
+    if (project.visibility === 'private') {
+      throw createError('This project is private.', 403, 'PRIVATE_PROJECT');
+    }
     if (project.ownership_mode !== 'team') {
       throw createError(
         'Invitations cannot be accepted for solo projects.',
@@ -862,6 +880,21 @@ export async function respondToInvitation(
   };
 }
 
+export async function clearMyInvitationInbox(userId, invitationId) {
+  if (!userId) throw createError('Authenticated user is required.', 401);
+
+  const inbox = supabaseAdmin
+    .from('project_invitations')
+    .update({ inbox_hidden_at: new Date().toISOString() }, { count: 'exact' })
+    .eq('invitee_id', userId)
+    .is('inbox_hidden_at', null);
+
+  const { count, error } = await (invitationId ? inbox.eq('id', invitationId) : inbox);
+
+  throwDatabaseError(error, 'Unable to clear your invitation inbox.');
+  return count ?? 0;
+}
+
 export async function listMyInvitations(userId) {
   if (!userId) {
     throw createError(
@@ -887,6 +920,7 @@ export async function listMyInvitations(userId) {
       )
     `)
     .eq('invitee_id', userId)
+    .is('inbox_hidden_at', null)
     .order('created_at', { ascending: false });
 
   throwDatabaseError(

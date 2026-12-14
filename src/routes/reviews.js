@@ -22,7 +22,7 @@ router.get('/queue', requireAuth, async (req, res, next) => {
       reviewerId: req.user.id,
     });
 
-    res.json({ projects });
+    res.set('Cache-Control', 'no-store').json({ projects });
   } catch (error) {
     next(error);
   }

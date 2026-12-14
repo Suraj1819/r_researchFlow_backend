@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { z } from 'zod';
 import { requireAuth } from '../middleware/auth.js';
 
 import {
@@ -10,7 +11,7 @@ import {
 import * as projectService from '../services/projectService.js';
 import * as technologyService from '../services/technologyService.js';
 import * as invitationService from '../services/invitationService.js';
-import { listMyTasks } from '../services/workspaceService.js';
+import { deleteMyTasks, listMyTasks } from '../services/workspaceService.js';
 
 const router = Router();
 
@@ -61,6 +62,21 @@ router.get('/my-tasks', requireAuth, async (req, res, next) => {
   }
 });
 
+const bulkDeleteTasksSchema = z.object({
+  task_ids: z.array(z.string().uuid()).min(1).max(100),
+});
+
+// POST /api/v1/projects/my-tasks/bulk-delete
+router.post('/my-tasks/bulk-delete', requireAuth, async (req, res, next) => {
+  try {
+    const { task_ids } = bulkDeleteTasksSchema.parse(req.body);
+    const deletedCount = await deleteMyTasks(requireUserId(req), task_ids);
+    return res.json({ deleted_count: deletedCount });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 // GET /api/v1/projects
 router.get('/', requireAuth, async (req, res, next) => {
   try {
@@ -98,7 +114,7 @@ router.post('/join', requireAuth, async (req, res, next) => {
 router.get('/lookup/:code', requireAuth, async (req, res, next) => {
   try {
     const code = requireParam(req.params.code, 'Project code');
-    const project = await projectService.lookupProjectByCode(code);
+    const project = await projectService.lookupProjectByCode(code, requireUserId(req));
 
     if (!project) {
       return res.status(404).json({
@@ -259,6 +275,17 @@ router.delete('/:id', requireAuth, async (req, res, next) => {
       success: true,
       message: 'Project deleted successfully.',
     });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/v1/projects/:id/finalize
+router.post('/:id/finalize', requireAuth, async (req, res, next) => {
+  try {
+    const projectId = requireParam(req.params.id, 'Project ID');
+    const project = await projectService.finalizeProject(projectId, requireUserId(req));
+    return res.json({ project });
   } catch (err) {
     return next(err);
   }
