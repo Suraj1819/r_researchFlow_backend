@@ -55,5 +55,8 @@ export function findNamedRecord(items, query, label, names, { fuzzy = false } = 
   const options = close.slice(0, 8).map(({ item }, index) =>
     `${index + 1}. ${names(item).filter(Boolean).join(' · ')}`,
   );
-  return { error: `Which ${label} did you mean?\n${options.join('\n')}` };
+  return {
+    error: `Which ${label} did you mean?\n${options.join('\n')}`,
+    candidates: close.slice(0, 8).map(({ item }) => item),
+  };
 }

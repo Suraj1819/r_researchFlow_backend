@@ -1,3 +1,5 @@
+import { listNotifications } from '../services/workspaceService.js';
+import { groupActionSchema, groupActionInstructions, isGroupJoinCommand, parseCurrentGroupCommand, runStudentGroupAction } from '../services/assistantGroupActions.js';
 import { isProjectWriteRequest, parseDirectProjectCommand } from '../services/assistantCommandParser.js';
 import { Router } from 'express';
 import multer from 'multer';
@@ -107,9 +109,12 @@ const FIELD_LABELS = {
 /* ------------------------------------------------------------------ */
 
 const inputSchema = z.object({
-  page: z.enum(['dashboard', 'groups', 'projects', 'meetings', 'tasks', 'workspace']),
+  page: z.enum(['dashboard', 'groups', 'projects', 'meetings', 'tasks', 'notifications', 'workspace']),
   locale: z.enum(['en', 'hi']),
   currentProjectId: z.string().uuid().optional(),
+  currentGroupId: z.string().uuid().optional(),
+  selectedGroupId: z.string().uuid().optional(),
+  selectedSubmissionProjectId: z.string().uuid().optional(),
   messages: z.array(
     z.object({
       role: z.enum(['user', 'assistant']),
@@ -122,7 +127,7 @@ const inputSchema = z.object({
 });
 
 const destinations = {
-  student: ['dashboard', 'groups', 'projects', 'meetings', 'tasks'],
+  student: ['dashboard', 'groups', 'projects', 'meetings', 'tasks', 'notifications'],
   faculty: ['dashboard', 'groups', 'meetings', 'student-lookup'],
 };
 
@@ -147,6 +152,8 @@ const guides = {
 
 const actionSchema = z.discriminatedUnion('type', [
   projectActionSchema,
+  groupActionSchema,
+  z.object({ type: z.literal('list_notifications'), unreadOnly: z.boolean().optional() }),
   z.object({
     type: z.literal('navigate'),
     destination: z.enum([
@@ -156,6 +163,7 @@ const actionSchema = z.discriminatedUnion('type', [
       'meetings',
       'tasks',
       'student-lookup',
+      'notifications',
     ]),
   }),
   z.object({
@@ -318,7 +326,9 @@ function buildSystemPrompt(role, page, locale, profile) {
     'Return a JSON object with reply (a concise string) and action (an object or null).',
     'For an explicit request to open a page, return a navigate action such as {"type":"navigate","destination":"groups"}.',
     'For a question about how to use a feature, give the steps and return action null.',
-    ...(role === 'student' ? [projectActionInstructions] : []),
+    'Students can open the Notifications page with a navigate action for destination notifications. For both student and faculty requests to read or list notifications, return {"type":"list_notifications","unreadOnly":false}, using true when the user explicitly wants unread messages. Faculty notification requests use this list action. Never invent notifications or redirect to My Tasks as a substitute.',
+
+    ...(role === 'student' ? [projectActionInstructions, groupActionInstructions] : []),
     'For a faculty command to create a regular submission group, or a follow-up that supplies missing details for that command, return a group_draft action.',
     'The group_draft action has this shape: {"type":"group_draft","draft":{"title":null,"description":null,"branch":null,"academic_year":null,"session_year":null,"semester":null,"coordinator_name":null,"starts_at":null,"submission_deadline":null}}.',
     'Required group fields are title, academic_year, session_year, semester and branch.',
@@ -362,6 +372,57 @@ async function respondToProjectAction(res, action, context) {
   }
 }
 
+async function respondToGroupAction(res, action, context) {
+  try {
+    const result = await runStudentGroupAction(action, {
+      ...context,
+    });
+    return res.json({ mode: 'gemini', ...result });
+  } catch (error) {
+    const status = error.status || error.statusCode;
+    if ([400, 403, 404, 409, 422].includes(status)) {
+      return res.status(status).json({ error: { message: error.message } });
+    }
+    console.error('[Assistant group action]', error.code || error.name);
+    return res.status(502).json({ error: { message: 'ResearchFlow could not complete this group action. Check the group before retrying.' } });
+  }
+}
+
+async function respondWithNotifications(res, userId, unreadOnly) {
+  try {
+    const notifications = await listNotifications(userId, { unreadOnly });
+    const results = notifications.slice(0, 5).map((notice, index) => {
+      const title = String(notice.title || 'Notification').trim().slice(0, 100);
+      const message = String(notice.message || '').trim().slice(0, 200);
+      return `${index + 1}. ${title}${message ? ` — ${message}` : ''}`;
+    });
+    const heading = unreadOnly ? 'Unread notifications' : 'Latest notifications';
+
+    return res.json({
+      mode: 'guide',
+      reply: results.length
+        ? `${heading}:\n${results.join('\n')}`
+        : unreadOnly ? 'You have no unread notifications.' : 'You have no notifications yet.',
+    });
+  } catch (error) {
+    console.error('[Assistant notifications]', error.code || error.name);
+    return res.status(502).json({ error: { message: 'Could not load your notifications. Please try again.' } });
+  }
+}
+
+function notificationRequest(question) {
+  const text = question.trim();
+  if (!/\bnotifications?\b|नोटिफिकेशन(?:्स)?|सूचनाएँ|सूचना/iu.test(text)) return null;
+  if (/\b(?:delete|clear|mark|send|create|disable|enable|mute)\b|हटा|भेज|बंद|मार्क/iu.test(text)) return null;
+  if (/\b(?:unread|new|latest|pending|recent|read|list)\b|अनरीड|नई|पढ़/iu.test(text)) {
+    return { unreadOnly: /\bunread\b|अनरीड|अनपढ़|बिना पढ़ी/iu.test(text), open: false };
+  }
+  if (/\b(?:open|show|go|khol(?:o| do)?|dikha(?:o| do)?)\b|खोल|दिखा/iu.test(text)) {
+    return { unreadOnly: false, open: true };
+  }
+  return null;
+}
+
 router.post('/chat', requireAuth, chatLimiter, async (req, res) => {
   const parsed = inputSchema.safeParse(req.body);
 
@@ -371,10 +432,43 @@ router.post('/chat', requireAuth, chatLimiter, async (req, res) => {
     });
   }
 
-  const { page, locale, messages, currentProjectId } = parsed.data;
+  const { page, locale, messages, currentProjectId, currentGroupId, selectedGroupId, selectedSubmissionProjectId } = parsed.data;
   const role = getRole(req.profile);
 
   const question = messages.at(-1).content;
+  const notifications = notificationRequest(question);
+  if (notifications) {
+    if (notifications.open && role === 'student') {
+      return res.json({
+        mode: 'guide', reply: 'Opening Notifications.',
+        action: { type: 'navigate', destination: 'notifications' },
+      });
+    }
+    return respondWithNotifications(res, req.user.id, notifications.unreadOnly);
+  }
+
+  if (selectedSubmissionProjectId && currentGroupId && role === 'student') {
+    return respondToGroupAction(res, { operation: 'fill_submission' }, {
+      user: req.user, profile: req.profile, currentGroupId,
+      selectedProjectId: selectedSubmissionProjectId, question,
+    });
+  }
+  if (selectedGroupId && role === 'student') {
+    return respondToGroupAction(
+      res, { operation: isGroupJoinCommand(question) ? 'join_group' : 'open_group' },
+      { user: req.user, profile: req.profile, selectedGroupId, question },
+    );
+  }
+
+  if (role === 'student') {
+    const currentGroupAction = parseCurrentGroupCommand(question, currentGroupId);
+    if (currentGroupAction) {
+      return respondToGroupAction(res, currentGroupAction, {
+        user: req.user, profile: req.profile, currentGroupId, question,
+      });
+    }
+  }
+
   const expectsProjectWrite = role === 'student' && isProjectWriteRequest(question);
   if (role === 'student') {
     const direct = parseDirectProjectCommand(question, currentProjectId);
@@ -393,6 +487,7 @@ router.post('/chat', requireAuth, chatLimiter, async (req, res) => {
   const model = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
 
   if (
+    role === 'faculty' &&
     /group|ग्रुप|समूह/i.test(question) &&
     /registration|reg\.?\s*(?:no|number)|\broll\b|रजिस्ट्रेशन|रोल/i.test(question)
   ) {
@@ -422,7 +517,7 @@ router.post('/chat', requireAuth, chatLimiter, async (req, res) => {
         max_tokens: 1400,
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: buildSystemPrompt(role, page, locale, req.profile) },
+          { role: 'system', content: buildSystemPrompt(role, page, locale, req.profile) + (currentGroupId ? ' The student is on a Group Submission page. Prefer student_group_action for group questions or form tasks. The server supplies the current group ID.' : '') },
           ...messages,
         ],
       }),
@@ -476,8 +571,16 @@ router.post('/chat', requireAuth, chatLimiter, async (req, res) => {
       action = { type: 'fill_form', form: 'profile', fields: {} };
     }
 
+    if (action?.type === 'list_notifications') {
+      return respondWithNotifications(res, req.user.id, action.unreadOnly === true);
+    }
+
     if (action?.type === 'project_action' && role === 'student') {
       return respondToProjectAction(res, action, { user: req.user, currentProjectId, question });
+    }
+
+    if (action?.type === 'student_group_action' && role === 'student') {
+      return respondToGroupAction(res, action, { user: req.user, profile: req.profile, currentGroupId, question });
     }
 
     if (expectsProjectWrite) {
