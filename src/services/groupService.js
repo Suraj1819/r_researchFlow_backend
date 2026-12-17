@@ -1,4 +1,3 @@
-
 import { supabaseAdmin } from '../config/supabase.js';
 import { AppError } from '../middleware/errorHandler.js';
 
@@ -15,6 +14,106 @@ function canManageGroup(group, userId, profile) {
     group.created_by === userId ||
     ['coordinator', 'admin'].includes(profile?.role)
   );
+}
+
+/* -------------------------------------------------------
+   Strict 4-Field Academic Matching Helpers
+   (Branch + Semester + Session + Academic Year)
+------------------------------------------------------- */
+
+function normalizeBranch(v) {
+  return String(v || '').trim().toUpperCase();
+}
+
+function normalizeSemester(v) {
+  const m = String(v || '').match(/([1-8])/);
+  return m ? m[1] : String(v || '').trim();
+}
+
+/* 4th Year and Final Year are treated as identical */
+function normalizeYear(v) {
+  const s = String(v || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.startsWith('1') || s.includes('first')) return '1st_year';
+  if (s.startsWith('2') || s.includes('second')) return '2nd_year';
+  if (s.startsWith('3') || s.includes('third')) return '3rd_year';
+  if (
+    s === '4' ||
+    s.startsWith('4th') ||
+    s.includes('fourth') ||
+    s.includes('final')
+  ) {
+    return 'final_4th_year';
+  }
+  return s;
+}
+
+function isYearLabelString(v) {
+  const s = String(v || '').trim().toLowerCase();
+  if (!s) return false;
+  return (
+    s.includes('year') ||
+    s.includes('final') ||
+    ['1st', '2nd', '3rd', '4th', '1', '2', '3', '4'].includes(s)
+  );
+}
+
+/* Canonical session key so "23-27", "2023-27", and "2023-2027" match cleanly */
+function normalizeSession(raw) {
+  const trimmed = String(raw || '').trim().toLowerCase();
+  if (!trimmed || isYearLabelString(trimmed)) return '';
+  const nums = trimmed.match(/\d{2,4}/g);
+  if (nums && nums.length >= 2) {
+    const startYear = nums[0].length === 2 ? `20${nums[0]}` : nums[0];
+    const endYear = nums[1].length === 2 ? `20${nums[1]}` : nums[1];
+    return `${startYear}-${endYear}`;
+  }
+  return trimmed.replace(/\s+/g, '');
+}
+
+function isStudentEligibleForGroup(studentProfile, group) {
+  if (!studentProfile || !group) return false;
+
+  // 1. Exact Branch Match (e.g. CSE == CSE, CE != CSE)
+  const sBranch = normalizeBranch(studentProfile.branch);
+  const gBranch = normalizeBranch(group.branch);
+  if (!sBranch || !gBranch || sBranch !== gBranch) return false;
+
+  // 2. Exact Semester Match (e.g. Semester 7 != Semester 8)
+  const sSem = normalizeSemester(studentProfile.semester);
+  const gSem = normalizeSemester(group.semester);
+  if (!sSem || !gSem || sSem !== gSem) return false;
+
+  // 3. Exact Academic Year Match (4th Year == Final Year)
+  const rawGroupYear =
+    group.academic_year ||
+    (isYearLabelString(group.session_year) ? group.session_year : '');
+  const gYear = normalizeYear(rawGroupYear);
+  const sYear = normalizeYear(studentProfile.academic_year);
+  if (!sYear || !gYear || sYear !== gYear) return false;
+
+  // 4. Exact Session Match
+  // If group has a batch session (e.g. "2023-27"), student's session_year must match it.
+  // If legacy group stored "Final Year" / "4th Year" in session_year, match against student's academic_year/session_year.
+  if (isYearLabelString(group.session_year)) {
+    const gSessionYear = normalizeYear(group.session_year);
+    const sSessionOrAcademicYear = normalizeYear(
+      isYearLabelString(studentProfile.session_year)
+        ? studentProfile.session_year
+        : studentProfile.academic_year
+    );
+    if (!sSessionOrAcademicYear || sSessionOrAcademicYear !== gSessionYear) {
+      return false;
+    }
+  } else {
+    const gSession = normalizeSession(group.session_year);
+    const sSession = normalizeSession(studentProfile.session_year);
+    if (!sSession || !gSession || sSession !== gSession) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 async function getGroupForManagement(groupId, userId, profile) {
@@ -98,15 +197,28 @@ function assertSubmissionEditable(submission) {
 export async function createGroup(userId, profile, payload) {
   assertStaff(profile);
 
+  const cleanBranch = normalizeBranch(payload.branch);
+  const cleanSemester = normalizeSemester(payload.semester);
+  const cleanSession = String(payload.session_year || '').trim();
+  const cleanYear = String(payload.academic_year || '').trim();
+
+  if (!cleanBranch || !cleanSemester || !cleanSession || !cleanYear) {
+    throw AppError(
+      400,
+      'INVALID_INPUT',
+      'Academic year, session, semester, and branch are required'
+    );
+  }
+
   const { data: group, error: groupError } = await supabaseAdmin
     .from('submission_groups')
     .insert({
       title: payload.title,
       description: payload.description || null,
-      academic_year: payload.academic_year,
-      semester: payload.semester || null,
-      branch: payload.branch || null,
-      session_year: payload.session_year || payload.academic_year,
+      academic_year: cleanYear,
+      semester: cleanSemester,
+      branch: cleanBranch,
+      session_year: cleanSession,
       coordinator_name: payload.coordinator_name || profile.full_name || null,
       starts_at: payload.starts_at || null,
       submission_deadline: payload.submission_deadline || null,
@@ -125,16 +237,11 @@ export async function createGroup(userId, profile, payload) {
     );
   }
 
-  const year = String(payload.academic_year || '').trim();
-
-  if (!year) return group;
-
   const { data: students, error: studentsError } = await supabaseAdmin
     .from('profiles')
-    .select('id, academic_year')
+    .select('id, academic_year, semester, session_year, branch')
     .eq('role', 'student')
-    .eq('is_active', true)
-    .not('academic_year', 'is', null);
+    .eq('is_active', true);
 
   if (studentsError) {
     console.error('[createGroup] Student lookup failed:', studentsError);
@@ -145,10 +252,9 @@ export async function createGroup(userId, profile, payload) {
     );
   }
 
-  const matchingStudents = (students || []).filter(
-    (student) =>
-      String(student.academic_year || '').trim().toLowerCase() ===
-      year.toLowerCase()
+  // Strictly notify only students whose Branch + Semester + Session + Academic Year all match
+  const matchingStudents = (students || []).filter((student) =>
+    isStudentEligibleForGroup(student, group)
   );
 
   if (!matchingStudents.length) return group;
@@ -161,7 +267,7 @@ export async function createGroup(userId, profile, payload) {
     recipient_id: student.id,
     type: 'submission_group',
     title: 'New project submission open',
-    message: `${group.title} — deadline ${deadline}. Join from Notifications.`,
+    message: `${group.title} (${group.branch} · Sem ${group.semester}) — deadline ${deadline}.`,
     metadata: { group_id: group.id },
   }));
 
@@ -196,7 +302,21 @@ export async function listGroups(profile, userId) {
   if (error) throw AppError(500, 'QUERY_FAILED', error.message);
 
   if (isStaff) return data || [];
-  const visibleGroups = data || [];
+
+  // Always fetch latest Branch, Semester, Session, and Academic Year from student profile
+  const { data: studentProfile, error: profileError } = await supabaseAdmin
+    .from('profiles')
+    .select('id, role, branch, semester, session_year, academic_year')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (profileError) throw AppError(500, 'QUERY_FAILED', profileError.message);
+
+  // Strict 4-field check: no bypass for previously joined groups of another semester
+  const visibleGroups = (data || []).filter((group) =>
+    isStudentEligibleForGroup(studentProfile, group)
+  );
+
   if (!visibleGroups.length) return visibleGroups;
 
   const { data: links, error: linkError } = await supabaseAdmin
@@ -273,6 +393,25 @@ export async function getGroup(groupId, userId, profile) {
 
   if (!group.is_published && group.created_by !== userId && !isStaff) {
     throw AppError(403, 'FORBIDDEN', 'Group not available');
+  }
+
+  // Strictly enforce 4-field profile match for students even on direct URL access
+  if (!isStaff) {
+    const { data: studentProfile, error: profileError } = await supabaseAdmin
+      .from('profiles')
+      .select('id, role, branch, semester, session_year, academic_year')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (profileError) throw AppError(500, 'QUERY_FAILED', profileError.message);
+
+    if (!isStudentEligibleForGroup(studentProfile, group)) {
+      throw AppError(
+        403,
+        'FORBIDDEN',
+        'This group is restricted to another branch, semester, session, or academic year'
+      );
+    }
   }
 
   const { data: membership, error: membershipError } = await supabaseAdmin
@@ -385,6 +524,18 @@ export async function updateGroup(groupId, userId, profile, payload) {
     updates.academic_year = updates.academic_year.trim();
   }
 
+  if (updates.branch !== undefined && updates.branch !== null) {
+    updates.branch = normalizeBranch(updates.branch);
+  }
+
+  if (updates.semester !== undefined && updates.semester !== null) {
+    updates.semester = normalizeSemester(updates.semester);
+  }
+
+  if (updates.session_year !== undefined && updates.session_year !== null) {
+    updates.session_year = String(updates.session_year).trim();
+  }
+
   const { data, error } = await supabaseAdmin
     .from('submission_groups')
     .update(updates)
@@ -492,7 +643,7 @@ export async function deleteGroup(groupId, userId, profile) {
 export async function joinGroup(groupId, userId) {
   const { data: group, error: groupError } = await supabaseAdmin
     .from('submission_groups')
-    .select('id, is_published')
+    .select('id, is_published, branch, semester, session_year, academic_year')
     .eq('id', groupId)
     .maybeSingle();
 
@@ -502,6 +653,24 @@ export async function joinGroup(groupId, userId) {
 
   if (!group || !group.is_published) {
     throw AppError(404, 'NOT_FOUND', 'Group not found');
+  }
+
+  const { data: studentProfile, error: profileError } = await supabaseAdmin
+    .from('profiles')
+    .select('id, role, branch, semester, session_year, academic_year')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (profileError) {
+    throw AppError(500, 'QUERY_FAILED', profileError.message);
+  }
+
+  if (!isStudentEligibleForGroup(studentProfile, group)) {
+    throw AppError(
+      403,
+      'FORBIDDEN',
+      'Your profile branch, semester, session, or academic year does not match this group'
+    );
   }
 
   const { error: membershipError } = await supabaseAdmin
@@ -940,7 +1109,6 @@ export async function getPptUrl(groupId, submissionId, profile) {
   };
 }
 
-// Delete an uploaded presentation
 export async function deletePpt(groupId, submissionId, userId, profile) {
   const isStaff = profile && STAFF_ROLES.includes(profile.role);
 
