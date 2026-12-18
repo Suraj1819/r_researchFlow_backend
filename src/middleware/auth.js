@@ -1,6 +1,16 @@
 
 import { createUserClient, supabaseAdmin } from '../config/supabase.js';
 
+// Share only concurrent requests; never reuse a completed authorization decision.
+const pendingUsers = new Map();
+const pendingProfiles = new Map();
+function coalesce(map, key, load) {
+  if (map.has(key)) return map.get(key);
+  const promise = Promise.resolve().then(load).finally(() => map.delete(key));
+  map.set(key, promise);
+  return promise;
+}
+
 /**
  * Verify Supabase access token and attach user + profile to req.
  */
@@ -27,7 +37,7 @@ export async function requireAuth(req, res, next) {
     const {
       data: { user },
       error: authError,
-    } = await supabase.auth.getUser(token);
+    } = await coalesce(pendingUsers, token, () => supabase.auth.getUser(token));
 
     if (authError || !user) {
       return res.status(401).json({
@@ -38,11 +48,11 @@ export async function requireAuth(req, res, next) {
       });
     }
 
-    const { data: profile, error: profileError } = await supabaseAdmin
+    const { data: profile, error: profileError } = await coalesce(pendingProfiles, user.id, () => supabaseAdmin
       .from('profiles')
       .select('*')
       .eq('id', user.id)
-      .maybeSingle();
+      .maybeSingle());
 
     if (profileError) {
       console.error('[auth] Profile lookup failed:', profileError.message);
