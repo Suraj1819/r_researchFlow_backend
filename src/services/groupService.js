@@ -1086,7 +1086,7 @@ export async function getPptUrl(groupId, submissionId, profile) {
 
   const { data: submission, error: lookupError } = await supabaseAdmin
     .from('group_submissions')
-    .select('*')
+    .select('ppt_path, ppt_name')
     .eq('id', submissionId)
     .eq('group_id', groupId)
     .maybeSingle();

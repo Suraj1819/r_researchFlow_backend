@@ -13,6 +13,7 @@ router.get('/', requireAuth, async (req, res, next) => {
       unreadOnly,
     });
 
+    res.set('Cache-Control', 'private, no-store');
     res.json({ notifications });
   } catch (err) {
     next(err);

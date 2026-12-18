@@ -669,7 +669,7 @@ export async function getDownloadUrl(projectId, fileId, userId) {
 
   const { data: file, error } = await supabaseAdmin
     .from('project_files')
-    .select('*')
+    .select('storage_path, original_name')
     .eq('id', fileId)
     .eq('project_id', projectId)
     .maybeSingle();

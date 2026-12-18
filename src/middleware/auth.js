@@ -74,8 +74,8 @@ export async function requireAuth(req, res, next) {
       });
     }
 
-    req.user = user;
-    req.profile = profile;
+    req.user = structuredClone(user);
+    req.profile = structuredClone(profile);
     req.accessToken = token;
     req.supabase = supabase;
 
