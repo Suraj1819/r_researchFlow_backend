@@ -9,7 +9,7 @@ async function assertProjectMember(
 ) {
   const { data: project, error: projectError } = await supabaseAdmin
     .from('projects')
-    .select('visibility, created_by')
+    .select('visibility, created_by, status, assigned_faculty_ids')
     .eq('id', projectId)
     .maybeSingle();
 
@@ -53,7 +53,10 @@ async function assertProjectMember(
 
     if (
       profile &&
-      ['faculty', 'reviewer', 'coordinator', 'admin'].includes(profile.role)
+      ['faculty', 'reviewer', 'coordinator', 'admin'].includes(profile.role) &&
+      project.visibility === 'faculty' &&
+      ['submitted','under_review','changes_requested','approved','rejected'].includes(project.status) &&
+      (profile.role === 'admin' || (project.assigned_faculty_ids || []).includes(userId))
     ) {
       return {
         team_role: 'faculty',

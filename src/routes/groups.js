@@ -213,7 +213,13 @@ router.post(
   '/:id/join',
   requireAuth,
   asyncRoute(async (req, res) => {
-    const { userId } = requireIdentity(req);
+    const { userId, profile } = requireIdentity(req);
+    if (profile.role !== 'student') {
+      const error = new Error('Student role required');
+      error.status = 403;
+      error.code = 'FORBIDDEN';
+      throw error;
+    }
     const groupId = validateId(req.params.id, 'group ID');
 
     const result = await groupService.joinGroup(groupId, userId);
@@ -227,7 +233,13 @@ router.patch(
   '/:id/submission',
   requireAuth,
   asyncRoute(async (req, res) => {
-    const { userId } = requireIdentity(req);
+    const { userId, profile } = requireIdentity(req);
+    if (profile.role !== 'student') {
+      const error = new Error('Student role required');
+      error.status = 403;
+      error.code = 'FORBIDDEN';
+      throw error;
+    }
     const groupId = validateId(req.params.id, 'group ID');
     const payload = parseBody(saveSchema, req.body);
 
@@ -247,7 +259,13 @@ router.post(
   requireAuth,
   upload.single('file'),
   asyncRoute(async (req, res) => {
-    const { userId } = requireIdentity(req);
+    const { userId, profile } = requireIdentity(req);
+    if (profile.role !== 'student') {
+      const error = new Error('Student role required');
+      error.status = 403;
+      error.code = 'FORBIDDEN';
+      throw error;
+    }
     const groupId = validateId(req.params.id, 'group ID');
 
     if (!req.file) {
@@ -272,7 +290,13 @@ router.post(
   '/:id/resubmission-request',
   requireAuth,
   asyncRoute(async (req, res) => {
-    const { userId } = requireIdentity(req);
+    const { userId, profile } = requireIdentity(req);
+    if (profile.role !== 'student') {
+      const error = new Error('Student role required');
+      error.status = 403;
+      error.code = 'FORBIDDEN';
+      throw error;
+    }
     const groupId = validateId(req.params.id, 'group ID');
     const payload = parseBody(resubmissionRequestSchema, req.body);
 
@@ -378,7 +402,7 @@ router.get(
   '/:id/submissions/:submissionId/ppt',
   requireAuth,
   asyncRoute(async (req, res) => {
-    const { profile } = requireIdentity(req);
+    const { userId, profile } = requireIdentity(req);
     const groupId = validateId(req.params.id, 'group ID');
     const submissionId = validateId(
       req.params.submissionId,
@@ -388,6 +412,7 @@ router.get(
     const result = await groupService.getPptUrl(
       groupId,
       submissionId,
+      userId,
       profile
     );
 

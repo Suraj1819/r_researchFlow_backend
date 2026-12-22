@@ -35,7 +35,7 @@ function throwQueryError(error, code, message) {
 async function getProjectForReview(projectId) {
   const { data: project, error } = await supabaseAdmin
     .from('projects')
-    .select('id, status, created_by, current_revision')
+    .select('id, status, created_by, current_revision, visibility, assigned_faculty_ids')
     .eq('id', projectId)
     .maybeSingle();
 
@@ -46,6 +46,12 @@ async function getProjectForReview(projectId) {
   }
 
   return project;
+}
+
+function assertAssigned(project, userId, profile) {
+  if (project.visibility !== 'faculty' || (profile.role !== 'admin' && !(project.assigned_faculty_ids || []).includes(userId))) {
+    throw AppError(403, 'FORBIDDEN', 'This project is not assigned to you');
+  }
 }
 
 export async function getReviewQueue(profile, { status, reviewerId } = {}) {
@@ -78,7 +84,8 @@ export async function getReviewQueue(profile, { status, reviewerId } = {}) {
         category:project_categories(id, name)${includeDecisions ? `,
         latest_reviews:project_reviews(id, revision, decision, overall_comment, created_at)` : ''}
       `)
-      .in('status', statuses);
+      .in('status', statuses).eq('visibility', 'faculty');
+    if (profile.role !== 'admin') query = query.contains('assigned_faculty_ids', [reviewerId]);
 
     if (reviewerId) {
       query = query.neq('created_by', reviewerId);
@@ -130,7 +137,9 @@ export async function getReviewQueue(profile, { status, reviewerId } = {}) {
 export async function getProjectReviews(projectId, userId, profile) {
   const isFaculty = profile && FACULTY_ROLES.includes(profile.role);
 
-  if (!isFaculty) {
+  if (isFaculty) {
+    assertAssigned(await getProjectForReview(projectId), userId, profile);
+  } else {
     const { data: member, error: memberError } = await supabaseAdmin
       .from('project_members')
       .select('id')
@@ -169,6 +178,7 @@ export async function submitReview(projectId, reviewerId, profile, payload) {
   assertFaculty(profile);
 
   const project = await getProjectForReview(projectId);
+  assertAssigned(project, reviewerId, profile);
 
   if (project.created_by === reviewerId) {
     throw AppError(403, 'FORBIDDEN', 'You cannot review your own project');
@@ -627,10 +637,9 @@ export async function useIdeaAsDraft(ideaId, userId) {
 
 export async function getCoordinatorStats(profile) {
   assertAdmin(profile);
+  const projectScope = query => profile.role === 'admin' ? query : query.contains('assigned_faculty_ids', [profile.id]).eq('visibility', 'faculty');
 
-  const { count: total, error: totalError } = await supabaseAdmin
-    .from('projects')
-    .select('id', { count: 'exact', head: true });
+  const { count: total, error: totalError } = await projectScope(supabaseAdmin.from('projects').select('id', { count: 'exact', head: true }));
 
   throwQueryError(
     totalError,
@@ -652,10 +661,7 @@ export async function getCoordinatorStats(profile) {
   const counts = {};
 
   for (const status of statuses) {
-    const { count, error } = await supabaseAdmin
-      .from('projects')
-      .select('id', { count: 'exact', head: true })
-      .eq('status', status);
+    const { count, error } = await projectScope(supabaseAdmin.from('projects').select('id', { count: 'exact', head: true }).eq('status', status));
 
     throwQueryError(
       error,
@@ -688,7 +694,7 @@ export async function getCoordinatorStats(profile) {
     'Failed to count faculty',
   );
 
-  const { data: recent, error: recentError } = await supabaseAdmin
+  const { data: recent, error: recentError } = await projectScope(supabaseAdmin
     .from('projects')
     .select(`
       id,
@@ -699,11 +705,10 @@ export async function getCoordinatorStats(profile) {
       updated_at,
       created_at,
       creator:profiles!projects_created_by_fkey(id, full_name),
-      category:project_categories(id, name)${includeDecisions ? `,
-        latest_reviews:project_reviews(id, revision, decision, overall_comment, created_at)` : ''}
+      category:project_categories(id, name)
       `)
     .order('updated_at', { ascending: false })
-    .limit(12);
+    .limit(12));
 
   throwQueryError(
     recentError,
@@ -711,7 +716,7 @@ export async function getCoordinatorStats(profile) {
     'Failed to load recent projects',
   );
 
-  const { data: queue, error: queueError } = await supabaseAdmin
+  const { data: queue, error: queueError } = await projectScope(supabaseAdmin
     .from('projects')
     .select(`
       id,
@@ -724,7 +729,7 @@ export async function getCoordinatorStats(profile) {
     `)
     .in('status', REVIEWABLE_STATUSES)
     .order('submitted_at', { ascending: true })
-    .limit(20);
+    .limit(20));
 
   throwQueryError(
     queueError,

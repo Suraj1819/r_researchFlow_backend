@@ -39,6 +39,15 @@ function requireParam(value, name) {
   return String(value).trim();
 }
 
+// GET /api/v1/projects/faculty-options?q=...
+router.get('/faculty-options', requireAuth, async (req, res, next) => {
+  try {
+    const q = z.string().trim().max(100).parse(req.query.q || '');
+    const faculty = await projectService.projectFacultyOptions(requireUserId(req), q);
+    return res.json({ faculty });
+  } catch (err) { return next(err); }
+});
+
 // POST /api/v1/projects/drafts
 router.post('/drafts', requireAuth, async (req, res, next) => {
   try {
@@ -296,10 +305,8 @@ router.post('/:id/submit', requireAuth, async (req, res, next) => {
   try {
     const projectId = requireParam(req.params.id, 'Project ID');
 
-    const project = await projectService.submitProject(
-      projectId,
-      requireUserId(req),
-    );
+    const { faculty_ids } = z.object({ faculty_ids: z.array(z.string().uuid()).default([]) }).parse(req.body || {});
+    const project = await projectService.submitProject(projectId, requireUserId(req), faculty_ids);
 
     return res.json({ project });
   } catch (err) {

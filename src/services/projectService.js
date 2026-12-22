@@ -1,6 +1,13 @@
 import { supabaseAdmin } from '../config/supabase.js';
 import { AppError } from '../middleware/errorHandler.js';
 
+export async function projectFacultyOptions(userId, term = '') {
+  if (term && term.length < 2) throw AppError(400, 'VALIDATION_ERROR', 'Enter at least two characters');
+  const { data, error } = await supabaseAdmin.rpc('rf_project_faculty_options', { p_student: userId, p_term: term });
+  if (error) throw AppError(500, 'QUERY_FAILED', 'Unable to find faculty');
+  return data || [];
+}
+
 function generateProjectCode() {
   const year = new Date().getFullYear();
   const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
@@ -135,7 +142,7 @@ export async function getProjectById(projectId, userId) {
       .maybeSingle();
     const staff = profile && ['faculty', 'reviewer', 'coordinator', 'admin'].includes(profile.role);
     const reviewable = ['submitted', 'under_review', 'changes_requested', 'approved', 'rejected'].includes(project.status);
-    if (!(staff && reviewable)) {
+    if (!(staff && reviewable && project.visibility === 'faculty' && (profile.role === 'admin' || (project.assigned_faculty_ids || []).includes(userId)))) {
       throw AppError(403, 'FORBIDDEN', 'You do not have access to this project');
     }
   }
@@ -240,6 +247,10 @@ export async function updateProject(projectId, userId, payload) {
   if (project.created_by !== userId &&
       (project.visibility === 'private' || payload.visibility === 'private')) {
     throw AppError(403, 'FORBIDDEN', 'Only the creator can manage a private project');
+  }
+  if (['submitted','under_review','changes_requested','approved','rejected'].includes(project.status)
+      && payload.visibility !== undefined && payload.visibility !== project.visibility) {
+    throw AppError(400, 'INVALID_VISIBILITY', 'Cannot change visibility after submission');
   }
   if (project.status === 'personal' && ['faculty', 'public'].includes(payload.visibility)) {
     throw AppError(400, 'INVALID_VISIBILITY', 'Finalized projects must stay private or team only');
@@ -383,6 +394,8 @@ export async function joinByProjectCode(userId, projectCode) {
     .maybeSingle();
   if (!project) throw AppError(404, 'NOT_FOUND', 'No project found with that Project ID');
   if (project.created_by === userId) return { project, already_member: true };
+  const { data: joiningProfile, error: joiningError } = await supabaseAdmin.from('profiles').select('role').eq('id', userId).maybeSingle();
+  if (joiningError || joiningProfile?.role !== 'student') throw AppError(403, 'FORBIDDEN', 'Only students can join a project team');
   if (project.visibility === 'private' || project.ownership_mode === 'solo') {
     throw AppError(404, 'NOT_FOUND', 'No project found with that Project ID');
   }
@@ -501,7 +514,7 @@ if (typeof _auditErr !== 'undefined' && _auditErr) console.warn('[audit]', _audi
   return { success: true };
 }
 
-export async function submitProject(projectId, userId) {
+export async function submitProject(projectId, userId, facultyIds = []) {
   const { data: project, error } = await supabaseAdmin
     .from('projects')
     .select(`*, members:project_members(id, student_id, team_role, membership_status), roster:project_roster(*)`)
@@ -518,7 +531,7 @@ export async function submitProject(projectId, userId) {
     .single();
   if (!membership) throw AppError(403, 'FORBIDDEN', 'Not a project member');
 
-  if (project.visibility === 'private') {
+  if (project.visibility !== 'faculty') {
     throw AppError(400, 'INVALID_VISIBILITY', 'Choose Faculty visibility before submitting');
   }
 
@@ -550,11 +563,26 @@ export async function submitProject(projectId, userId) {
     throw AppError(400, 'VALIDATION_ERROR', 'Project is not ready for submission', fieldErrors);
   }
 
+  // Resolve recipients before making the submission visible.
+  if (project.created_by !== userId) throw AppError(403, 'FORBIDDEN', 'Only the project owner can submit');
+  let assigned = [...new Set(facultyIds)];
+  if (assigned.length === 0) {
+    const candidates = await projectFacultyOptions(userId);
+    if (!candidates.length) throw AppError(400, 'NO_MATCHING_FACULTY', 'No matching faculty. Select faculty manually.');
+    assigned = [candidates[0].id];
+  } else {
+    const { data: eligible, error: validationError } = await supabaseAdmin.from('profiles')
+      .select('id').in('id', assigned).in('role', ['faculty', 'reviewer', 'coordinator']);
+    if (validationError) throw AppError(500, 'QUERY_FAILED', 'Unable to verify faculty');
+    if (eligible?.length !== assigned.length || assigned.includes(userId)) throw AppError(400, 'INVALID_FACULTY', 'One or more selected faculty are not eligible');
+  }
+
   const { data: submitted, error: subErr } = await supabaseAdmin
     .from('projects')
-    .update({ status: 'submitted', submitted_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+    .update({ assigned_faculty_ids: assigned, status: 'submitted', submitted_at: new Date().toISOString(), updated_at: new Date().toISOString() })
     .eq('id', projectId)
     .eq('status', project.status)
+    .eq('visibility', 'faculty')
     .select()
     .single();
   if (subErr || !submitted) throw AppError(409, 'CONFLICT', 'Project was modified concurrently; please retry');
@@ -770,6 +798,11 @@ export async function lookupProjectByCode(projectCode, userId) {
   }
 
   if (!project) return null;
+
+  if (project.created_by !== userId) {
+    const { data: viewer, error: viewerError } = await supabaseAdmin.from('profiles').select('role').eq('id', userId).maybeSingle();
+    if (viewerError || viewer?.role !== 'student') return null;
+  }
 
   // Only show active project members.
   const activeMembers = (project.members || [])

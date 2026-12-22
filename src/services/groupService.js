@@ -10,9 +10,9 @@ function assertStaff(profile) {
 }
 
 function canManageGroup(group, userId, profile) {
-  return (
-    group.created_by === userId ||
-    ['coordinator', 'admin'].includes(profile?.role)
+  return Boolean(
+    group && userId && STAFF_ROLES.includes(profile?.role) &&
+    (group.created_by === userId || profile.role === 'admin')
   );
 }
 
@@ -72,7 +72,7 @@ function normalizeSession(raw) {
 }
 
 function isStudentEligibleForGroup(studentProfile, group) {
-  if (!studentProfile || !group) return false;
+  if (studentProfile?.role !== 'student' || !group) return false;
 
   // 1. Exact Branch Match (e.g. CSE == CSE, CE != CSE)
   const sBranch = normalizeBranch(studentProfile.branch);
@@ -138,7 +138,7 @@ async function getGroupForManagement(groupId, userId, profile) {
     throw AppError(
       403,
       'FORBIDDEN',
-      'Only the group creator, coordinator, or admin can manage this group'
+      'Only the group creator or an admin can manage this group'
     );
   }
 
@@ -239,7 +239,7 @@ export async function createGroup(userId, profile, payload) {
 
   const { data: students, error: studentsError } = await supabaseAdmin
     .from('profiles')
-    .select('id, academic_year, semester, session_year, branch')
+    .select('id, role, academic_year, semester, session_year, branch')
     .eq('role', 'student')
     .eq('is_active', true);
 
@@ -295,7 +295,12 @@ export async function listGroups(profile, userId) {
     .select('*, creator:profiles!submission_groups_created_by_fkey(id, full_name)')
     .order('created_at', { ascending: false });
 
-  if (!isStaff) query = query.eq('is_published', true);
+  if (isStaff && profile.role !== 'admin') {
+    query = query.eq('created_by', userId);
+  } else if (!isStaff) {
+    if (profile?.role !== 'student') throw AppError(403, 'FORBIDDEN', 'Student or staff role required');
+    query = query.eq('is_published', true);
+  }
 
   const { data, error } = await query;
 
@@ -303,14 +308,8 @@ export async function listGroups(profile, userId) {
 
   if (isStaff) return data || [];
 
-  // Always fetch latest Branch, Semester, Session, and Academic Year from student profile
-  const { data: studentProfile, error: profileError } = await supabaseAdmin
-    .from('profiles')
-    .select('id, role, branch, semester, session_year, academic_year')
-    .eq('id', userId)
-    .maybeSingle();
-
-  if (profileError) throw AppError(500, 'QUERY_FAILED', profileError.message);
+  // requireAuth already loaded this user's current profile for this request.
+  const studentProfile = profile;
 
   // Strict 4-field check: no bypass for previously joined groups of another semester
   const visibleGroups = (data || []).filter((group) =>
@@ -391,21 +390,16 @@ export async function getGroup(groupId, userId, profile) {
 
   const isStaff = profile && STAFF_ROLES.includes(profile.role);
 
-  if (!group.is_published && group.created_by !== userId && !isStaff) {
+  if (isStaff && !canManageGroup(group, userId, profile)) {
+    throw AppError(403, 'FORBIDDEN', 'You can access only your own groups');
+  }
+  if (!isStaff && !group.is_published) {
     throw AppError(403, 'FORBIDDEN', 'Group not available');
   }
 
   // Strictly enforce 4-field profile match for students even on direct URL access
   if (!isStaff) {
-    const { data: studentProfile, error: profileError } = await supabaseAdmin
-      .from('profiles')
-      .select('id, role, branch, semester, session_year, academic_year')
-      .eq('id', userId)
-      .maybeSingle();
-
-    if (profileError) throw AppError(500, 'QUERY_FAILED', profileError.message);
-
-    if (!isStudentEligibleForGroup(studentProfile, group)) {
+    if (!isStudentEligibleForGroup(profile, group)) {
       throw AppError(
         403,
         'FORBIDDEN',
@@ -1081,8 +1075,8 @@ export async function reviewResubmission(
   return data;
 }
 
-export async function getPptUrl(groupId, submissionId, profile) {
-  assertStaff(profile);
+export async function getPptUrl(groupId, submissionId, userId, profile) {
+  await getGroupForManagement(groupId, userId, profile);
 
   const { data: submission, error: lookupError } = await supabaseAdmin
     .from('group_submissions')
@@ -1111,6 +1105,8 @@ export async function getPptUrl(groupId, submissionId, profile) {
 
 export async function deletePpt(groupId, submissionId, userId, profile) {
   const isStaff = profile && STAFF_ROLES.includes(profile.role);
+  if (isStaff) await getGroupForManagement(groupId, userId, profile);
+  else if (profile?.role !== 'student') throw AppError(403, 'FORBIDDEN', 'Student role required');
 
   const { data: submission, error: lookupError } = await supabaseAdmin
     .from('group_submissions')
@@ -1128,9 +1124,7 @@ export async function deletePpt(groupId, submissionId, userId, profile) {
     throw AppError(404, 'NOT_FOUND', 'Submission not found');
   }
 
-  if (isStaff) {
-    await getGroupForManagement(groupId, userId, profile);
-  } else {
+  if (!isStaff) {
     if (submission.student_id !== userId) {
       throw AppError(
         403,
