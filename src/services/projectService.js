@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { supabaseAdmin } from '../config/supabase.js';
 import { AppError } from '../middleware/errorHandler.js';
 
@@ -325,73 +326,106 @@ async function canJoinFinalizedTeamProject(projectId, userId) {
 }
 
 export async function saveRoster(projectId, userId, members) {
-  const { data: membership } = await supabaseAdmin
-    .from('project_members')
-    .select('team_role')
-    .eq('project_id', projectId)
-    .eq('student_id', userId)
-    .eq('membership_status', 'active')
-    .single();
+  const { data: membership, error: membershipError } = await supabaseAdmin
+    .from('project_members').select('team_role')
+    .eq('project_id', projectId).eq('student_id', userId)
+    .eq('membership_status', 'active').maybeSingle();
+  if (membershipError) throw AppError(500, 'QUERY_FAILED', 'Could not verify project membership');
   if (!membership || membership.team_role !== 'leader') {
     throw AppError(403, 'FORBIDDEN', 'Only the leader can edit the team roster');
   }
   if (!Array.isArray(members) || members.length > 4) {
     throw AppError(400, 'TEAM_SIZE_INVALID', 'Provide zero to four additional teammates.');
   }
+  const clean = value => typeof value === 'string' ? value.trim() : '';
+  const normal = value => clean(value).toLowerCase();
   const seen = new Set();
-  for (const member of members) {
-    if (!member.full_name || member.full_name.trim().length < 2) {
-      throw AppError(400, 'VALIDATION_ERROR', 'Each member needs a full name');
+  const submitted = members.map((m, index) => {
+    const registration = clean(m?.registration_number);
+    const roll = clean(m?.roll_number);
+    if (!registration && !roll) throw AppError(400, 'VALIDATION_ERROR', 'Enter a registration or roll number for each teammate');
+    const key = registration ? 'reg:' + normal(registration) : 'roll:' + normal(roll);
+    if (seen.has(key)) throw AppError(400, 'DUPLICATE_MEMBER', 'Duplicate teammate in team roster');
+    seen.add(key);
+    return {
+      registration_number: registration || null,
+      roll_number: roll || null,
+      full_name: clean(m?.full_name) || '',
+      department: clean(m?.department) || null,
+      semester: clean(m?.semester) || null,
+      academic_year: clean(m?.academic_year) || null,
+      responsibility: clean(m?.responsibility) || null,
+      sort_order: index + 1,
+    };
+  });
+
+  const { data: prior, error: readError } = await supabaseAdmin.from('project_roster')
+    .select('*').eq('project_id', projectId).eq('is_leader', false);
+  if (readError) throw AppError(500, 'QUERY_FAILED', 'Unable to read team roster');
+  const previous = prior || [];
+  const used = new Set();
+  const match = (old, incoming) => {
+    // Preserve a previously linked identity only when supplied identifiers agree.
+    if (incoming.registration_number && old.registration_number) {
+      if (normal(incoming.registration_number) !== normal(old.registration_number)) return false;
+      return !incoming.roll_number || !old.roll_number || normal(incoming.roll_number) === normal(old.roll_number);
     }
-    if (!member.registration_number || !member.registration_number.trim()) {
-      throw AppError(400, 'VALIDATION_ERROR', 'Each teammate needs a registration number');
-    }
-    if (!member.roll_number || !member.roll_number.trim()) {
-      throw AppError(400, 'VALIDATION_ERROR', 'Each teammate needs a roll number');
-    }
-    if (!member.responsibility || !member.responsibility.trim()) {
-      throw AppError(400, 'VALIDATION_ERROR', 'Each teammate needs a role/responsibility');
-    }
-    const regNo = member.registration_number.trim().toLowerCase();
-    if (seen.has(regNo)) throw AppError(400, 'DUPLICATE_MEMBER', 'Duplicate registration number in team roster');
-    seen.add(regNo);
+    // A roll can identify a manual roster entry with no registration. Never
+    // reassign an existing linked account merely because the roll matches.
+    return !old.linked_student_id && incoming.roll_number && old.roll_number &&
+      normal(incoming.roll_number) === normal(old.roll_number) && !old.registration_number;
+  };
+  const rows = submitted.map(incoming => {
+    const candidates = previous.filter(old=>!used.has(old.id) && match(old,incoming));
+    const old = candidates.length === 1 ? candidates[0] : null;
+    if (old) used.add(old.id);
+    return {
+      id: old?.id || randomUUID(),
+      project_id: projectId,
+      ...incoming,
+      full_name: incoming.full_name || (old?.linked_student_id ? clean(old.full_name) : ''),
+      email: old?.email || null,
+      is_leader: false,
+      // Never trust a client-supplied student ID or grant membership.
+      linked_student_id: old?.linked_student_id || null,
+    };
+  });
+  const retainedLinked = previous.filter(old=>old.linked_student_id && !used.has(old.id));
+  if (rows.length + retainedLinked.length > 4) {
+    throw AppError(400,'TEAM_SIZE_INVALID','The existing linked team members must be retained. Reduce additional manual entries.');
   }
-  await supabaseAdmin.from('project_roster').delete().eq('project_id', projectId).eq('is_leader', false);
-  if (members.length === 0) {
-    await supabaseAdmin.from('projects').update({ updated_at: new Date().toISOString() }).eq('id', projectId);
-    return [];
+  // Perform writes before removing obsolete unlinked entries; keep linked
+  // roster rows intact and never touch real project_members or invitations.
+  if (rows.length) {
+    const {error:writeError} = await supabaseAdmin.from('project_roster').upsert(rows,{onConflict:'id'});
+    if (writeError) {
+      console.error('[saveRoster]',writeError.code,writeError.message);
+      throw AppError(500,'SAVE_FAILED','Failed to save team roster');
+    }
   }
-  const rows = members.map((m, i) => ({
-    project_id: projectId,
-    full_name: m.full_name.trim(),
-    email: m.email?.trim() || null,
-    registration_number: m.registration_number.trim(),
-    roll_number: m.roll_number.trim(),
-    department: m.department?.trim() || null,
-    academic_year: m.academic_year?.trim() || null,
-    semester: m.semester?.trim() || null,
-    responsibility: m.responsibility.trim(),
-    is_leader: false,
-    sort_order: i + 1,
-  }));
-  const { data, error } = await supabaseAdmin.from('project_roster').insert(rows).select();
-  if (error) {
-    console.error('[saveRoster]', error);
-    throw AppError(500, 'SAVE_FAILED', 'Failed to save team roster');
+  const obsolete = previous.filter(row=>!row.linked_student_id && !used.has(row.id)).map(row=>row.id);
+  if (obsolete.length) {
+    const {error:deleteError} = await supabaseAdmin.from('project_roster').delete()
+      .eq('project_id',projectId).eq('is_leader',false).is('linked_student_id',null).in('id',obsolete);
+    if (deleteError) throw AppError(500,'SAVE_FAILED','Could not finish saving team roster');
   }
-  await supabaseAdmin.from('projects').update({ updated_at: new Date().toISOString() }).eq('id', projectId);
-  return data;
+  await supabaseAdmin.from('projects').update({updated_at:new Date().toISOString()}).eq('id',projectId);
+  const {data:result,error:resultError} = await supabaseAdmin.from('project_roster').select('*')
+    .eq('project_id',projectId).eq('is_leader',false).order('sort_order');
+  if (resultError) throw AppError(500,'QUERY_FAILED','Could not reload team roster');
+  return result || [];
 }
 
 export async function joinByProjectCode(userId, projectCode) {
   const code = (projectCode || '').trim().toUpperCase();
   if (!code) throw AppError(400, 'VALIDATION_ERROR', 'Project ID is required');
 
-  const { data: project } = await supabaseAdmin
+  const { data: project, error: lookupError } = await supabaseAdmin
     .from('projects')
     .select('id, project_code, title, ownership_mode, status, visibility, created_by')
     .eq('project_code', code)
     .maybeSingle();
+  if (lookupError) throw AppError(500, 'QUERY_FAILED', 'Could not look up project');
   if (!project) throw AppError(404, 'NOT_FOUND', 'No project found with that Project ID');
   if (project.created_by === userId) return { project, already_member: true };
   const { data: joiningProfile, error: joiningError } = await supabaseAdmin.from('profiles').select('role').eq('id', userId).maybeSingle();
@@ -408,7 +442,7 @@ export async function joinByProjectCode(userId, projectCode) {
     .eq('student_id', userId)
     .maybeSingle();
   if (existing?.membership_status === 'active') return { project, already_member: true };
-  if (project.status === 'personal' && !(await canJoinFinalizedTeamProject(project.id, userId))) {
+  if (project.status === 'personal' && project.visibility !== 'team' && !(await canJoinFinalizedTeamProject(project.id, userId))) {
     throw AppError(404, 'NOT_FOUND', 'No project found with that Project ID');
   }
 
@@ -602,24 +636,37 @@ if (typeof _auditErr !== 'undefined' && _auditErr) console.warn('[audit]', _audi
 
 
 export async function searchStudents(search, excludeIds = []) {
-  const registrationNumber =
-    typeof search === 'object'
-      ? String(search.registrationNumber || '').trim()
-      : '';
+  const filters =
+    search && typeof search === 'object' ? search : {};
 
-  const rollNumber =
-    typeof search === 'object'
-      ? String(search.rollNumber || '').trim()
-      : '';
+  const registrationNumber = String(
+    filters.registrationNumber ??
+    filters.registration_number ??
+    ''
+  ).trim();
+
+  const rollNumber = String(
+    filters.rollNumber ??
+    filters.roll_number ??
+    ''
+  ).trim();
 
   const q =
     typeof search === 'string'
       ? search.trim()
-      : String(search.q || '').trim();
+      : String(filters.q ?? '').trim();
 
   if (!registrationNumber && !rollNumber && !q) {
     return [];
   }
+
+  const excludedIds = new Set(
+    Array.isArray(excludeIds) ? excludeIds : []
+  );
+
+  // Escape LIKE wildcard characters.
+  const escapeLike = (value) =>
+    value.replace(/[\\%_]/g, '\\$&');
 
   let query = supabaseAdmin
     .from('profiles')
@@ -632,6 +679,8 @@ export async function searchStudents(search, excludeIds = []) {
       roll_number,
       academic_year,
       semester,
+      session_year,
+      branch,
       department_id,
       bio,
       avatar_url,
@@ -645,36 +694,81 @@ export async function searchStudents(search, excludeIds = []) {
     .eq('role', 'student')
     .eq('is_active', true);
 
+  // Both identifiers must match the same student.
   if (registrationNumber && rollNumber) {
     query = query
-      .ilike('registration_number', registrationNumber)
-      .ilike('roll_number', rollNumber);
-  } else if (registrationNumber) {
-    query = query.ilike('registration_number', registrationNumber);
-  } else if (rollNumber) {
-    query = query.ilike('roll_number', rollNumber);
-  } else {
-    query = query.or(
-      `full_name.ilike.%${q}%,registration_number.ilike.%${q}%,roll_number.ilike.%${q}%`
+      .ilike(
+        'registration_number',
+        escapeLike(registrationNumber)
+      )
+      .ilike(
+        'roll_number',
+        escapeLike(rollNumber)
+      );
+  }
+
+  // Search using registration number only.
+  else if (registrationNumber) {
+    query = query.ilike(
+      'registration_number',
+      escapeLike(registrationNumber)
     );
   }
 
-  const { data, error } = await query.limit(20);
+  // Search using roll number only.
+  else if (rollNumber) {
+    query = query.ilike(
+      'roll_number',
+      escapeLike(rollNumber)
+    );
+  }
+
+  // General student search.
+  else {
+    const safeSearch = escapeLike(q)
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"');
+
+    query = query.or(
+      [
+        `full_name.ilike."%${safeSearch}%"`,
+        `registration_number.ilike."%${safeSearch}%"`,
+        `roll_number.ilike."%${safeSearch}%"`
+      ].join(',')
+    );
+  }
+
+  const { data, error } = await query
+    .order('full_name', { ascending: true })
+    .limit(20);
 
   if (error) {
-  console.error('[searchStudents] Supabase error:', {
-    message: error.message,
-    code: error.code,
-    details: error.details,
-    hint: error.hint,
-  });
+    console.error('[searchStudents] Supabase error:', {
+      message: error.message,
+      code: error.code,
+      details: error.details,
+      hint: error.hint,
+    });
 
-  throw AppError(500, 'QUERY_FAILED', 'Failed to search student profiles');
-}
+    throw AppError(
+      500,
+      'QUERY_FAILED',
+      'Failed to search student profiles'
+    );
+  }
 
-  return (data || []).filter(
-    (student) => !excludeIds.includes(student.id)
-  );
+  return (data || [])
+    .filter((student) => !excludedIds.has(student.id))
+    .map((student) => ({
+      ...student,
+      registration_number:
+        student.registration_number ?? null,
+      roll_number: student.roll_number ?? null,
+      academic_year: student.academic_year ?? null,
+      semester: student.semester ?? null,
+      session_year: student.session_year ?? null,
+      branch: student.branch ?? null,
+    }));
 }
 
 
@@ -771,6 +865,8 @@ export async function lookupProjectByCode(projectCode, userId) {
           full_name,
           registration_number,
           roll_number,
+          academic_year,
+          semester,
           avatar_url
         )
       ),
@@ -816,7 +912,7 @@ export async function lookupProjectByCode(projectCode, userId) {
   if (project.created_by !== userId) {
     if (project.visibility === 'private' || project.ownership_mode === 'solo') return null;
     const isMember = activeMembers.some((member) => member.student_id === userId);
-    if (project.status === 'personal' && !isMember &&
+    if (project.status === 'personal' && project.visibility !== 'team' && !isMember &&
         !(await canJoinFinalizedTeamProject(project.id, userId))) return null;
   }
 
@@ -824,10 +920,12 @@ export async function lookupProjectByCode(projectCode, userId) {
   const roster = (project.roster || [])
     .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
 
+  const alreadyMember = project.created_by === userId || activeMembers.some(m => m.student_id === userId);
   return {
     ...project,
-    members: activeMembers,
-    roster,
+    already_member: project.created_by === userId || activeMembers.some(m => m.student_id === userId),
+    members: activeMembers.map(({ student, ...member }) => ({ ...member, student: student ? (alreadyMember ? student : { id: student.id, full_name: student.full_name, avatar_url: student.avatar_url }) : null })),
+    roster: project.created_by === userId || activeMembers.some(m => m.student_id === userId) ? roster : [],
     team_size: activeMembers.length,
   };
 }

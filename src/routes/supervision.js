@@ -342,6 +342,7 @@ router.get(
 function studentMeetingPreview(meeting, participant) {
   return {
     id: meeting.id,
+    meeting_code: meeting.meeting_code || meeting.code || `RF-${String(meeting.meeting_date || new Date().getFullYear()).slice(0,4)}-${String(meeting.id).replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(-4).padEnd(4,"0")}`,
     title: meeting.title,
     meeting_date: meeting.meeting_date,
     start_time: meeting.start_time,
@@ -460,6 +461,7 @@ router.post(
       meeting_link,
       location,
       student_ids = [],
+      meeting_code,
     } = req.body ?? {};
 
     if (
@@ -544,10 +546,16 @@ router.post(
       );
     }
 
+    const normalizedCode = typeof meeting_code === 'string' ? meeting_code.trim().toUpperCase() : null;
+    if (normalizedCode && !/^RF-\d{4}-[A-Z0-9]{4}$/.test(normalizedCode)) {
+      return fail(res, 400, 'Invalid meeting ID.', 'INVALID_MEETING_CODE');
+    }
+
     const { data: meeting, error } = await supabaseAdmin
       .from('supervision_meetings')
       .insert({
         faculty_id: req.profile.id,
+        ...(normalizedCode ? { meeting_code: normalizedCode } : {}),
         ...team,
         title: title.trim(),
         agenda:
@@ -568,12 +576,14 @@ router.post(
       .select('*')
       .single();
 
+    if (error?.code === '23505') return fail(res, 409, 'Meeting ID already exists. Reopen the schedule form and try again.', 'MEETING_CODE_EXISTS');
     if (error) throw error;
 
     if (uniqueStudentIds.length) {
       const rows = uniqueStudentIds.map((studentId) => ({
         meeting_id: meeting.id,
         student_id: studentId,
+        join_source: 'invited',
       }));
 
       const { error: insertError } = await supabaseAdmin
@@ -609,6 +619,161 @@ router.post(
 
     return res.status(201).json({ meeting, notification_warning });
   }),
+);
+
+// ============================================================
+// JOIN MEETING BY ID
+// ============================================================
+
+const joinAttempts = new Map();
+
+const joinCleanup = setInterval(() => {
+  for (const [key, value] of joinAttempts) {
+    if (value.until <= Date.now()) {
+      joinAttempts.delete(key);
+    }
+  }
+}, 60000);
+
+joinCleanup.unref?.();
+
+router.post(
+  '/meetings/join-by-code',
+  requireRole('student'),
+  asyncHandler(async (req, res) => {
+    const code = String(req.body?.code || '')
+      .trim()
+      .toUpperCase();
+
+    const studentId = req.profile.id;
+
+    // Validate meeting code
+    if (!/^RF-\d{4}-[A-Z0-9]{4}$/.test(code)) {
+      return fail(
+        res,
+        400,
+        'Enter a valid meeting ID.',
+        'INVALID_MEETING_CODE'
+      );
+    }
+
+    // Rate limiting
+    let attempt = joinAttempts.get(studentId);
+
+    if (!attempt || attempt.until <= Date.now()) {
+      attempt = {
+        count: 0,
+        until: Date.now() + 600000,
+      };
+
+      joinAttempts.set(studentId, attempt);
+    }
+
+    if (++attempt.count > 8) {
+      return fail(
+        res,
+        429,
+        'Too many attempts. Try again in 10 minutes.',
+        'RATE_LIMITED'
+      );
+    }
+
+    // Join meeting using database RPC
+    const { data, error } = await supabaseAdmin.rpc(
+      'rf_join_meeting_by_code',
+      {
+        p_code: code,
+        p_student: studentId,
+      }
+    );
+
+    if (error) throw error;
+
+    if (!data?.meeting_id) {
+      return fail(
+        res,
+        404,
+        'Meeting ID not found or meeting is no longer scheduled.',
+        'MEETING_NOT_FOUND'
+      );
+    }
+
+    // ========================================================
+    // FIX: Save joining source when missing
+    // ========================================================
+
+    const { error: sourceError } = await supabaseAdmin
+      .from('supervision_meeting_participants')
+      .update({
+        join_source: 'code',
+      })
+      .eq('meeting_id', data.meeting_id)
+      .eq('student_id', studentId)
+      .is('join_source', null);
+
+    if (sourceError) throw sourceError;
+
+    // Fetch and verify saved participant
+    const {
+      data: participant,
+      error: participantError,
+    } = await supabaseAdmin
+      .from('supervision_meeting_participants')
+      .select('*')
+      .eq('meeting_id', data.meeting_id)
+      .eq('student_id', studentId)
+      .single();
+
+    if (participantError) throw participantError;
+
+    if (!participant?.join_source) {
+      return fail(
+        res,
+        500,
+        'Meeting joining source could not be saved.',
+        'JOIN_SOURCE_SAVE_FAILED'
+      );
+    }
+
+    console.log('[Meeting Join]', {
+      meeting_id: data.meeting_id,
+      response: participant.response,
+      join_source: participant.join_source,
+    });
+
+    // Fetch meeting
+    const meeting = await getMeeting(data.meeting_id);
+
+    if (!meeting) {
+      return fail(
+        res,
+        404,
+        'Meeting not found.',
+        'MEETING_NOT_FOUND'
+      );
+    }
+
+    // Fetch faculty and supervision details
+    const staffNames = await getMeetingStaffNames([
+      meeting,
+    ]);
+
+    const staff = meetingStaff(meeting, staffNames);
+
+    // Return meeting information
+    return res
+      .set('Cache-Control', 'private, no-store')
+      .json({
+        meeting: {
+          ...studentMeetingPreview(
+            meeting,
+            participant
+          ),
+          ...staff,
+          join_source: participant.join_source,
+        },
+      });
+  })
 );
 
 // GET /supervision/meetings/:meetingId
