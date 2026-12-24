@@ -1,3 +1,4 @@
+import aiRouter from './ai.js';
 
 import { Router } from 'express';
 import meRouter from './me.js';
@@ -13,11 +14,13 @@ import reviewsRouter from './reviews.js';
 import ideasRouter from './ideas.js';
 import adminRouter from './admin.js';
 import supervisionRouter from './supervision.js';
+import facultyWorkspaceRouter from './facultyWorkspace.js';
 
 const router = Router();
 
 router.use('/health', healthRouter);
 router.use('/me', meRouter);
+router.use('/ai', aiRouter);
 
 // Projects
 router.use('/projects', projectsRouter);
@@ -43,5 +46,8 @@ router.use('/admin', adminRouter);
 
 // Meetings & Supervision
 router.use('/supervision', supervisionRouter);
+
+// Faculty Workspace
+router.use('/faculty-workspace', facultyWorkspaceRouter);
 
 export default router;

@@ -26,13 +26,41 @@ const isFaculty = (req) => facultyRoles.includes(req.profile?.role);
 const isStudent = (req) => req.profile?.role === 'student';
 
 const profileFields =
-  'id, full_name, role, registration_number, roll_number, avatar_url';
+  'id, full_name, role, registration_number, roll_number, avatar_url, branch';
 
 const isValidId = (value) =>
   typeof value === 'string' &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
     value,
   );
+
+// Manual participants are meeting records, never profile IDs or notification recipients.
+const registrationKey = value => String(value ?? '').trim().toLowerCase();
+function normalizeManualParticipants(value) {
+  if (!Array.isArray(value) || value.length > 100) return null;
+  const seen = new Set();
+  const result = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const fields = [['full_name',120],['registration_number',60],['branch',120]];
+    const person = {};
+    for (const [key,max] of fields) {
+      if (typeof item[key] !== 'string') return null;
+      const text = item[key].trim();
+      if (!text || text.length > max) return null;
+      person[key] = text;
+    }
+    const reg = registrationKey(person.registration_number);
+    if (seen.has(reg)) return null;
+    seen.add(reg);
+    result.push(person);
+  }
+  return result;
+}
+function hasParticipantOverlap(manual, registered) {
+  const ids = new Set(manual.map(p => registrationKey(p.registration_number)));
+  return registered.some(p => ids.has(registrationKey(p.registration_number)));
+}
 
 async function getMeeting(meetingId) {
   const { data, error } = await supabaseAdmin
@@ -461,6 +489,7 @@ router.post(
       meeting_link,
       location,
       student_ids = [],
+      manual_participants = [],
       meeting_code,
     } = req.body ?? {};
 
@@ -514,6 +543,9 @@ router.post(
       return fail(res, 400, 'student_ids must be an array.');
     }
 
+    const manual = normalizeManualParticipants(manual_participants);
+    if (!manual) return fail(res, 400, 'Manual participants require unique registration numbers, name and branch (maximum 100).', 'INVALID_MANUAL_PARTICIPANTS');
+
     const explicitTeam = Object.fromEntries([...supervisionTeamFields, ...manualTeamFields]
       .filter((field) => Object.hasOwn(req.body ?? {}, field))
       .map((field) => [field, req.body[field]]));
@@ -546,6 +578,8 @@ router.post(
       );
     }
 
+    if (hasParticipantOverlap(manual, students)) return fail(res, 400, 'A selected student is also in the manual list.', 'DUPLICATE_PARTICIPANT');
+
     const normalizedCode = typeof meeting_code === 'string' ? meeting_code.trim().toUpperCase() : null;
     if (normalizedCode && !/^RF-\d{4}-[A-Z0-9]{4}$/.test(normalizedCode)) {
       return fail(res, 400, 'Invalid meeting ID.', 'INVALID_MEETING_CODE');
@@ -555,6 +589,7 @@ router.post(
       .from('supervision_meetings')
       .insert({
         faculty_id: req.profile.id,
+        manual_participants: manual,
         ...(normalizedCode ? { meeting_code: normalizedCode } : {}),
         ...team,
         title: title.trim(),
@@ -621,160 +656,28 @@ router.post(
   }),
 );
 
-// ============================================================
-// JOIN MEETING BY ID
-// ============================================================
-
+// Join by a shared code: register the authenticated student as pending.
+// Existing responses are never overwritten. Limit code guessing per process.
 const joinAttempts = new Map();
-
 const joinCleanup = setInterval(() => {
-  for (const [key, value] of joinAttempts) {
-    if (value.until <= Date.now()) {
-      joinAttempts.delete(key);
-    }
-  }
+  for (const [key, value] of joinAttempts) if (value.until <= Date.now()) joinAttempts.delete(key);
 }, 60000);
-
 joinCleanup.unref?.();
-
-router.post(
-  '/meetings/join-by-code',
-  requireRole('student'),
-  asyncHandler(async (req, res) => {
-    const code = String(req.body?.code || '')
-      .trim()
-      .toUpperCase();
-
-    const studentId = req.profile.id;
-
-    // Validate meeting code
-    if (!/^RF-\d{4}-[A-Z0-9]{4}$/.test(code)) {
-      return fail(
-        res,
-        400,
-        'Enter a valid meeting ID.',
-        'INVALID_MEETING_CODE'
-      );
-    }
-
-    // Rate limiting
-    let attempt = joinAttempts.get(studentId);
-
-    if (!attempt || attempt.until <= Date.now()) {
-      attempt = {
-        count: 0,
-        until: Date.now() + 600000,
-      };
-
-      joinAttempts.set(studentId, attempt);
-    }
-
-    if (++attempt.count > 8) {
-      return fail(
-        res,
-        429,
-        'Too many attempts. Try again in 10 minutes.',
-        'RATE_LIMITED'
-      );
-    }
-
-    // Join meeting using database RPC
-    const { data, error } = await supabaseAdmin.rpc(
-      'rf_join_meeting_by_code',
-      {
-        p_code: code,
-        p_student: studentId,
-      }
-    );
-
-    if (error) throw error;
-
-    if (!data?.meeting_id) {
-      return fail(
-        res,
-        404,
-        'Meeting ID not found or meeting is no longer scheduled.',
-        'MEETING_NOT_FOUND'
-      );
-    }
-
-    // ========================================================
-    // FIX: Save joining source when missing
-    // ========================================================
-
-    const { error: sourceError } = await supabaseAdmin
-      .from('supervision_meeting_participants')
-      .update({
-        join_source: 'code',
-      })
-      .eq('meeting_id', data.meeting_id)
-      .eq('student_id', studentId)
-      .is('join_source', null);
-
-    if (sourceError) throw sourceError;
-
-    // Fetch and verify saved participant
-    const {
-      data: participant,
-      error: participantError,
-    } = await supabaseAdmin
-      .from('supervision_meeting_participants')
-      .select('*')
-      .eq('meeting_id', data.meeting_id)
-      .eq('student_id', studentId)
-      .single();
-
-    if (participantError) throw participantError;
-
-    if (!participant?.join_source) {
-      return fail(
-        res,
-        500,
-        'Meeting joining source could not be saved.',
-        'JOIN_SOURCE_SAVE_FAILED'
-      );
-    }
-
-    console.log('[Meeting Join]', {
-      meeting_id: data.meeting_id,
-      response: participant.response,
-      join_source: participant.join_source,
-    });
-
-    // Fetch meeting
-    const meeting = await getMeeting(data.meeting_id);
-
-    if (!meeting) {
-      return fail(
-        res,
-        404,
-        'Meeting not found.',
-        'MEETING_NOT_FOUND'
-      );
-    }
-
-    // Fetch faculty and supervision details
-    const staffNames = await getMeetingStaffNames([
-      meeting,
-    ]);
-
-    const staff = meetingStaff(meeting, staffNames);
-
-    // Return meeting information
-    return res
-      .set('Cache-Control', 'private, no-store')
-      .json({
-        meeting: {
-          ...studentMeetingPreview(
-            meeting,
-            participant
-          ),
-          ...staff,
-          join_source: participant.join_source,
-        },
-      });
-  })
-);
+router.post('/meetings/join-by-code', requireRole('student'), asyncHandler(async (req, res) => {
+  const code = String(req.body?.code || '').trim().toUpperCase();
+  if (!/^RF-\d{4}-[A-Z0-9]{4}$/.test(code)) return fail(res, 400, 'Enter a valid meeting ID.', 'INVALID_MEETING_CODE');
+  const key = req.profile.id;
+  let attempt = joinAttempts.get(key);
+  if (!attempt || attempt.until <= Date.now()) { attempt = { count: 0, until: Date.now() + 600000 }; joinAttempts.set(key, attempt); }
+  if (++attempt.count > 8) return fail(res, 429, 'Too many attempts. Try again in 10 minutes.', 'RATE_LIMITED');
+  const { data, error } = await supabaseAdmin.rpc('rf_join_meeting_by_code', { p_code: code, p_student: key });
+  if (error) throw error;
+  if (!data?.meeting_id) return fail(res, 404, 'Meeting ID not found or meeting is no longer scheduled.', 'MEETING_NOT_FOUND');
+  const meeting = await getMeeting(data.meeting_id);
+  if (!meeting) return fail(res, 404, 'Meeting not found.');
+  const staff = meetingStaff(meeting, await getMeetingStaffNames([meeting]));
+  return res.set('Cache-Control', 'private, no-store').json({ meeting: { ...studentMeetingPreview(meeting, { student_id: key, response: data.response }), ...staff } });
+}));
 
 // GET /supervision/meetings/:meetingId
 router.get(
@@ -829,9 +732,16 @@ router.get(
     const studentMap = new Map(students.map((student) => [student.id, student]));
     return res.json({
       meeting: {
-        ...meeting,
+        ...(studentViewer ? Object.fromEntries(Object.entries(meeting).filter(([key]) => key !== 'manual_participants')) : meeting),
         ...staff,
-        ...(studentViewer && { details_unlocked: true }),
+        ...(studentViewer && {
+          details_unlocked: true,
+          // Accepted students may see only the name and registration number.
+          // Never return manual branch, account data or invitation status here.
+          manual_participants: (Array.isArray(meeting.manual_participants) ? meeting.manual_participants : [])
+            .filter(person => typeof person?.full_name === 'string' && typeof person?.registration_number === 'string')
+            .map(({ full_name, registration_number }) => ({ full_name, registration_number })),
+        }),
         participants: participants.map((item) => ({
           ...(studentViewer
             ? {
@@ -891,6 +801,24 @@ router.patch(
       }
     }
 
+    const body = req.body ?? {};
+    const hasManual = Object.hasOwn(body, 'manual_participants');
+    const manual = normalizeManualParticipants(hasManual ? body.manual_participants : meeting.manual_participants ?? []);
+    if (!manual) return fail(res, 400, 'Manual participants require unique registration numbers, name and branch (maximum 100).', 'INVALID_MANUAL_PARTICIPANTS');
+    if (hasManual) updates.manual_participants = manual;
+
+    // Editing adds registered invitees and never deletes existing responses.
+    const requested = body.student_ids ?? [];
+    if (!Array.isArray(requested) || requested.some(id => !isValidId(id))) return fail(res, 400, 'Invalid student IDs.');
+    const ids = [...new Set(requested)];
+    const newCandidates = ids.length ? await getStudentProfiles(ids, {activeOnly:true}) : [];
+    if (newCandidates.length !== ids.length) return fail(res, 400, 'One or more selected student accounts are invalid.');
+    if ((hasManual || ids.length) && manual.length) {
+      const existing = await getMeetingParticipants([meeting.id]);
+      const current = await getStudentProfiles([...new Set(existing.map(p => p.student_id))]);
+      if (hasParticipantOverlap(manual, [...current,...newCandidates])) return fail(res, 400, 'A selected student is also in the manual list. Remove the manual entry before inviting the account.', 'DUPLICATE_PARTICIPANT');
+    }
+
     if (!normalizeManualTeamNames(updates)) {
       return fail(res, 400, 'Enter a name of up to 120 characters for each supervision role.', 'INVALID_TEAM_NAME');
     }
@@ -948,7 +876,22 @@ router.patch(
       .single();
 
     if (error) throw error;
-    return res.json({ meeting: data });
+    let notification_warning = false;
+    if (ids.length) {
+      // Ignore existing invitations atomically, so their response/source remains intact.
+      const {data: inserted, error: inviteError} = await supabaseAdmin
+        .from('supervision_meeting_participants')
+        .upsert(ids.map(student_id => ({meeting_id:meeting.id,student_id,join_source:'invited'})), {onConflict:'meeting_id,student_id',ignoreDuplicates:true})
+        .select('student_id');
+      if (inviteError) throw inviteError;
+      if (inserted?.length) {
+        const {error: notificationError} = await supabaseAdmin.from('notifications').insert(inserted.map(({student_id})=>({
+          recipient_id:student_id,type:'supervision_meeting',title:'Supervision meeting invitation',message:data.title,metadata:{meeting_id:meeting.id}
+        })));
+        if (notificationError) {notification_warning = true; console.error('[supervision:invite]',notificationError);}
+      }
+    }
+    return res.json({ meeting: data, notification_warning });
   }),
 );
 

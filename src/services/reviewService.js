@@ -1,4 +1,3 @@
-
 import { supabaseAdmin } from '../config/supabase.js';
 import { AppError } from '../middleware/errorHandler.js';
 
@@ -49,7 +48,10 @@ async function getProjectForReview(projectId) {
 }
 
 function assertAssigned(project, userId, profile) {
-  if (project.visibility !== 'faculty' || (profile.role !== 'admin' && !(project.assigned_faculty_ids || []).includes(userId))) {
+  if (
+    project.visibility !== 'faculty' ||
+    (profile.role !== 'admin' && !(project.assigned_faculty_ids || []).includes(userId))
+  ) {
     throw AppError(403, 'FORBIDDEN', 'This project is not assigned to you');
   }
 }
@@ -64,7 +66,9 @@ export async function getReviewQueue(profile, { status, reviewerId } = {}) {
   const includeDecisions = status === 'all';
   const statuses = includeDecisions
     ? DASHBOARD_STATUSES
-    : status ? [status] : REVIEWABLE_STATUSES;
+    : status
+      ? [status]
+      : REVIEWABLE_STATUSES;
 
   function buildQuery() {
     let query = supabaseAdmin
@@ -84,18 +88,23 @@ export async function getReviewQueue(profile, { status, reviewerId } = {}) {
         category:project_categories(id, name)${includeDecisions ? `,
         latest_reviews:project_reviews(id, revision, decision, overall_comment, created_at)` : ''}
       `)
-      .in('status', statuses).eq('visibility', 'faculty');
-    if (profile.role !== 'admin') query = query.contains('assigned_faculty_ids', [reviewerId]);
+      .in('status', statuses)
+      .eq('visibility', 'faculty');
+
+    if (profile.role !== 'admin') {
+      query = query.contains('assigned_faculty_ids', [reviewerId]);
+    }
 
     if (reviewerId) {
       query = query.neq('created_by', reviewerId);
     }
 
     return includeDecisions
-      ? query.order('id', { ascending: true })
-        .order('created_at', { referencedTable: 'latest_reviews', ascending: false })
-        .order('id', { referencedTable: 'latest_reviews', ascending: false })
-        .limit(1, { referencedTable: 'latest_reviews' })
+      ? query
+          .order('id', { ascending: true })
+          .order('created_at', { referencedTable: 'latest_reviews', ascending: false })
+          .order('id', { referencedTable: 'latest_reviews', ascending: false })
+          .limit(1, { referencedTable: 'latest_reviews' })
       : query.order('submitted_at', { ascending: true });
   }
 
@@ -119,18 +128,25 @@ export async function getReviewQueue(profile, { status, reviewerId } = {}) {
 
     for (const { latest_reviews, ...project } of data) {
       const review = latest_reviews?.[0];
-      if (project.status === 'rejected' && review?.decision === 'rejected'
-        && review.revision === (project.current_revision || 1)) {
-        project.latest_rejection = { overall_comment: review.overall_comment, created_at: review.created_at };
+      if (
+        project.status === 'rejected' &&
+        review?.decision === 'rejected' &&
+        review.revision === (project.current_revision || 1)
+      ) {
+        project.latest_rejection = {
+          overall_comment: review.overall_comment,
+          created_at: review.created_at,
+        };
       }
       projects.push(project);
     }
     lastId = data[data.length - 1].id;
   }
 
-  return projects.sort((a, b) =>
-    (Date.parse(b.updated_at || b.submitted_at) || 0) -
-    (Date.parse(a.updated_at || a.submitted_at) || 0),
+  return projects.sort(
+    (a, b) =>
+      (Date.parse(b.updated_at || b.submitted_at) || 0) -
+      (Date.parse(a.updated_at || a.submitted_at) || 0),
   );
 }
 
@@ -148,11 +164,7 @@ export async function getProjectReviews(projectId, userId, profile) {
       .eq('membership_status', 'active')
       .maybeSingle();
 
-    throwQueryError(
-      memberError,
-      'QUERY_FAILED',
-      'Failed to verify project membership',
-    );
+    throwQueryError(memberError, 'QUERY_FAILED', 'Failed to verify project membership');
 
     if (!member) {
       throw AppError(403, 'FORBIDDEN', 'Access denied');
@@ -198,33 +210,20 @@ export async function submitReview(projectId, reviewerId, profile, payload) {
   const requestedChanges = payload.requested_changes?.trim() || null;
 
   if (decision === 'changes_requested' && !requestedChanges) {
-    throw AppError(
-      400,
-      'VALIDATION_ERROR',
-      'Please specify the changes required',
-    );
+    throw AppError(400, 'VALIDATION_ERROR', 'Please specify the changes required');
   }
 
   if (
     (overallComment && overallComment.length > 5000) ||
     (requestedChanges && requestedChanges.length > 5000)
   ) {
-    throw AppError(
-      400,
-      'VALIDATION_ERROR',
-      'Review feedback must not exceed 5000 characters',
-    );
+    throw AppError(400, 'VALIDATION_ERROR', 'Review feedback must not exceed 5000 characters');
   }
 
   const scores = payload.scores || {};
 
   for (const [key, value] of Object.entries(scores)) {
-    if (
-      !key.trim() ||
-      typeof value !== 'number' ||
-      !Number.isFinite(value) ||
-      value < 0
-    ) {
+    if (!key.trim() || typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
       throw AppError(400, 'VALIDATION_ERROR', 'Invalid rubric scores');
     }
   }
@@ -237,18 +236,10 @@ export async function submitReview(projectId, reviewerId, profile, payload) {
       .eq('is_active', true)
       .maybeSingle();
 
-    throwQueryError(
-      rubricError,
-      'QUERY_FAILED',
-      'Failed to validate review rubric',
-    );
+    throwQueryError(rubricError, 'QUERY_FAILED', 'Failed to validate review rubric');
 
     if (!rubric) {
-      throw AppError(
-        400,
-        'VALIDATION_ERROR',
-        'The selected rubric is unavailable',
-      );
+      throw AppError(400, 'VALIDATION_ERROR', 'The selected rubric is unavailable');
     }
 
     const criteria = Array.isArray(rubric.criteria) ? rubric.criteria : [];
@@ -258,11 +249,7 @@ export async function submitReview(projectId, reviewerId, profile, payload) {
       const maxScore = Number(criterion?.max_score);
 
       if (!key || !Number.isFinite(maxScore) || maxScore < 0) {
-        throw AppError(
-          400,
-          'INVALID_RUBRIC',
-          'The configured rubric contains invalid criteria',
-        );
+        throw AppError(400, 'INVALID_RUBRIC', 'The configured rubric contains invalid criteria');
       }
 
       if (
@@ -300,8 +287,7 @@ export async function submitReview(projectId, reviewerId, profile, payload) {
       overall_comment: overallComment,
       rubric_id: payload.rubric_id || null,
       scores,
-      requested_changes:
-        decision === 'changes_requested' ? requestedChanges : null,
+      requested_changes: decision === 'changes_requested' ? requestedChanges : null,
     })
     .select()
     .single();
@@ -331,7 +317,6 @@ export async function submitReview(projectId, reviewerId, profile, payload) {
 
   if (statusError || !updatedProject) {
     console.error('[submitReview:status]', statusError);
-
     throw AppError(
       500,
       'UPDATE_FAILED',
@@ -339,7 +324,6 @@ export async function submitReview(projectId, reviewerId, profile, payload) {
     );
   }
 
-  // Notify the project creator and every active team member.
   const { data: members, error: membersError } = await supabaseAdmin
     .from('project_members')
     .select('student_id')
@@ -370,9 +354,8 @@ export async function submitReview(projectId, reviewerId, profile, payload) {
           ? 'Faculty has rejected your project. Open the review for details.'
           : `Faculty has requested changes to your project. ${requestedChanges || 'Check the review comments.'}`;
 
-    const notificationMessage = [overallComment, requestedChanges]
-      .filter(Boolean)
-      .join('\n\n') || fallbackMessage;
+    const notificationMessage =
+      [overallComment, requestedChanges].filter(Boolean).join('\n\n') || fallbackMessage;
 
     const notificationRows = recipientIds.map((recipientId) => ({
       recipient_id: recipientId,
@@ -393,25 +376,20 @@ export async function submitReview(projectId, reviewerId, profile, payload) {
         .insert(notificationRows);
 
       if (notificationError) {
-        console.error(
-          '[submitReview:notifications]',
-          notificationError,
-        );
+        console.error('[submitReview:notifications]', notificationError);
       }
     }
   }
 
-  const { error: auditError } = await supabaseAdmin
-    .from('audit_logs')
-    .insert({
-      actor_id: reviewerId,
-      action: `review.${decision}`,
-      entity_type: 'project',
-      entity_id: projectId,
-      metadata: {
-        review_id: review.id,
-      },
-    });
+  const { error: auditError } = await supabaseAdmin.from('audit_logs').insert({
+    actor_id: reviewerId,
+    action: `review.${decision}`,
+    entity_type: 'project',
+    entity_id: projectId,
+    metadata: {
+      review_id: review.id,
+    },
+  });
 
   if (auditError) {
     console.warn('[submitReview:audit]', auditError.message);
@@ -428,11 +406,7 @@ export async function resubmitProject(projectId, userId) {
   }
 
   if (project.status !== 'changes_requested') {
-    throw AppError(
-      400,
-      'INVALID_STATE',
-      'Project is not in changes_requested state',
-    );
+    throw AppError(400, 'INVALID_STATE', 'Project is not in changes_requested state');
   }
 
   const nextRevision = (project.current_revision || 1) + 1;
@@ -446,11 +420,7 @@ export async function resubmitProject(projectId, userId) {
       notes: 'Resubmission after changes requested',
     });
 
-  throwQueryError(
-    revisionError,
-    'CREATE_FAILED',
-    'Failed to create project revision',
-  );
+  throwQueryError(revisionError, 'CREATE_FAILED', 'Failed to create project revision');
 
   const { data: updated, error: updateError } = await supabaseAdmin
     .from('projects')
@@ -465,11 +435,7 @@ export async function resubmitProject(projectId, userId) {
     .select()
     .maybeSingle();
 
-  throwQueryError(
-    updateError,
-    'UPDATE_FAILED',
-    'Failed to resubmit project',
-  );
+  throwQueryError(updateError, 'UPDATE_FAILED', 'Failed to resubmit project');
 
   if (!updated) {
     throw AppError(
@@ -479,17 +445,15 @@ export async function resubmitProject(projectId, userId) {
     );
   }
 
-  const { error: auditError } = await supabaseAdmin
-    .from('audit_logs')
-    .insert({
-      actor_id: userId,
-      action: 'project.resubmitted',
-      entity_type: 'project',
-      entity_id: projectId,
-      metadata: {
-        revision: nextRevision,
-      },
-    });
+  const { error: auditError } = await supabaseAdmin.from('audit_logs').insert({
+    actor_id: userId,
+    action: 'project.resubmitted',
+    entity_type: 'project',
+    entity_id: projectId,
+    metadata: {
+      revision: nextRevision,
+    },
+  });
 
   if (auditError) {
     console.warn('[resubmitProject:audit]', auditError.message);
@@ -505,11 +469,7 @@ export async function listRubrics() {
     .eq('is_active', true)
     .order('is_default', { ascending: false });
 
-  throwQueryError(
-    error,
-    'QUERY_FAILED',
-    'Failed to load review rubrics',
-  );
+  throwQueryError(error, 'QUERY_FAILED', 'Failed to load review rubrics');
 
   return data || [];
 }
@@ -552,30 +512,75 @@ export async function getIdea(id) {
   return data;
 }
 
+async function resolveCategoryId(payload) {
+  if (payload.category_id) return payload.category_id;
+  const name = payload.category_name?.trim();
+  if (!name) return null;
+
+  const { data } = await supabaseAdmin
+    .from('project_categories')
+    .select('id')
+    .ilike('name', name)
+    .maybeSingle();
+
+  return data?.id || null;
+}
+
 export async function createIdea(authorId, profile, payload) {
-  assertFaculty(profile);
+  const categoryId = await resolveCategoryId(payload);
+
+  const insertRow = {
+    title: payload.title,
+    problem_statement: payload.problem_statement || null,
+    description: payload.description || null,
+    suggested_features: payload.suggested_features || [],
+    recommended_technologies: payload.recommended_technologies || [],
+    difficulty: payload.difficulty || 'medium',
+    estimated_duration: payload.estimated_duration || null,
+    expected_outcome: payload.expected_outcome || null,
+    category_id: categoryId,
+    author_id: authorId,
+    is_published: Boolean(payload.is_published),
+  };
+
+  if (payload.branch) insertRow.branch = payload.branch;
+  if (Array.isArray(payload.branches) && payload.branches.length) {
+    insertRow.branches = payload.branches;
+  }
+  if (payload.department_id) insertRow.department_id = payload.department_id;
+  if (Array.isArray(payload.department_ids) && payload.department_ids.length) {
+    insertRow.department_ids = payload.department_ids;
+  }
+  if (payload.target_track) insertRow.target_track = payload.target_track;
+  if (payload.evaluation_criteria) {
+    insertRow.evaluation_criteria = payload.evaluation_criteria;
+  }
 
   const { data, error } = await supabaseAdmin
     .from('project_ideas')
-    .insert({
-      title: payload.title,
-      problem_statement: payload.problem_statement || null,
-      description: payload.description || null,
-      suggested_features: payload.suggested_features || [],
-      recommended_technologies: payload.recommended_technologies || [],
-      difficulty: payload.difficulty || 'medium',
-      estimated_duration: payload.estimated_duration || null,
-      expected_outcome: payload.expected_outcome || null,
-      category_id: payload.category_id || null,
-      author_id: authorId,
-      is_published: payload.is_published ?? false,
-    })
+    .insert(insertRow)
     .select()
     .single();
 
   throwQueryError(error, 'CREATE_FAILED', 'Failed to create project idea');
 
   return data;
+}
+
+export async function deleteIdea(ideaId, userId, profile) {
+  const idea = await getIdea(ideaId);
+  const isAdmin = Boolean(profile && ADMIN_ROLES.includes(profile.role));
+
+  if (!isAdmin && idea.author_id !== userId) {
+    throw AppError(403, 'FORBIDDEN', 'Only the author can delete this idea');
+  }
+
+  const { error } = await supabaseAdmin
+    .from('project_ideas')
+    .delete()
+    .eq('id', ideaId);
+
+  throwQueryError(error, 'DELETE_FAILED', 'Failed to delete project idea');
 }
 
 export async function useIdeaAsDraft(ideaId, userId) {
@@ -595,8 +600,7 @@ export async function useIdeaAsDraft(ideaId, userId) {
     .insert({
       project_code: code,
       title: idea.title,
-      short_description:
-        (idea.description || '').slice(0, 500) || idea.title,
+      short_description: (idea.description || '').slice(0, 500) || idea.title,
       problem_statement: idea.problem_statement,
       objectives: idea.suggested_features || [],
       project_type: 'major',
@@ -637,15 +641,18 @@ export async function useIdeaAsDraft(ideaId, userId) {
 
 export async function getCoordinatorStats(profile) {
   assertAdmin(profile);
-  const projectScope = query => profile.role === 'admin' ? query : query.contains('assigned_faculty_ids', [profile.id]).eq('visibility', 'faculty');
+  const projectScope = (query) =>
+    profile.role === 'admin'
+      ? query
+      : query
+          .contains('assigned_faculty_ids', [profile.id])
+          .eq('visibility', 'faculty');
 
-  const { count: total, error: totalError } = await projectScope(supabaseAdmin.from('projects').select('id', { count: 'exact', head: true }));
-
-  throwQueryError(
-    totalError,
-    'QUERY_FAILED',
-    'Failed to load project statistics',
+  const { count: total, error: totalError } = await projectScope(
+    supabaseAdmin.from('projects').select('id', { count: 'exact', head: true }),
   );
+
+  throwQueryError(totalError, 'QUERY_FAILED', 'Failed to load project statistics');
 
   const statuses = [
     'draft',
@@ -661,13 +668,14 @@ export async function getCoordinatorStats(profile) {
   const counts = {};
 
   for (const status of statuses) {
-    const { count, error } = await projectScope(supabaseAdmin.from('projects').select('id', { count: 'exact', head: true }).eq('status', status));
-
-    throwQueryError(
-      error,
-      'QUERY_FAILED',
-      `Failed to count ${status} projects`,
+    const { count, error } = await projectScope(
+      supabaseAdmin
+        .from('projects')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', status),
     );
+
+    throwQueryError(error, 'QUERY_FAILED', `Failed to count ${status} projects`);
 
     counts[status] = count || 0;
   }
@@ -677,65 +685,53 @@ export async function getCoordinatorStats(profile) {
     .select('id', { count: 'exact', head: true })
     .eq('role', 'student');
 
-  throwQueryError(
-    studentsError,
-    'QUERY_FAILED',
-    'Failed to count students',
-  );
+  throwQueryError(studentsError, 'QUERY_FAILED', 'Failed to count students');
 
   const { count: faculty, error: facultyError } = await supabaseAdmin
     .from('profiles')
     .select('id', { count: 'exact', head: true })
     .in('role', ['faculty', 'reviewer']);
 
-  throwQueryError(
-    facultyError,
-    'QUERY_FAILED',
-    'Failed to count faculty',
-  );
+  throwQueryError(facultyError, 'QUERY_FAILED', 'Failed to count faculty');
 
-  const { data: recent, error: recentError } = await projectScope(supabaseAdmin
-    .from('projects')
-    .select(`
-      id,
-      project_code,
-      title,
-      status,
-      submitted_at,
-      updated_at,
-      created_at,
-      creator:profiles!projects_created_by_fkey(id, full_name),
-      category:project_categories(id, name)
+  const { data: recent, error: recentError } = await projectScope(
+    supabaseAdmin
+      .from('projects')
+      .select(`
+        id,
+        project_code,
+        title,
+        status,
+        submitted_at,
+        updated_at,
+        created_at,
+        creator:profiles!projects_created_by_fkey(id, full_name),
+        category:project_categories(id, name)
       `)
-    .order('updated_at', { ascending: false })
-    .limit(12));
-
-  throwQueryError(
-    recentError,
-    'QUERY_FAILED',
-    'Failed to load recent projects',
+      .order('updated_at', { ascending: false })
+      .limit(12),
   );
 
-  const { data: queue, error: queueError } = await projectScope(supabaseAdmin
-    .from('projects')
-    .select(`
-      id,
-      project_code,
-      title,
-      status,
-      submitted_at,
-      creator:profiles!projects_created_by_fkey(id, full_name),
-      category:project_categories(id, name)
-    `)
-    .in('status', REVIEWABLE_STATUSES)
-    .order('submitted_at', { ascending: true })
-    .limit(20));
+  throwQueryError(recentError, 'QUERY_FAILED', 'Failed to load recent projects');
 
-  throwQueryError(
-    queueError,
-    'QUERY_FAILED',
-    'Failed to load review queue',
+  const { data: queue, error: queueError } = await projectScope(
+    supabaseAdmin
+      .from('projects')
+      .select(`
+        id,
+        project_code,
+        title,
+        status,
+        submitted_at,
+        creator:profiles!projects_created_by_fkey(id, full_name),
+        category:project_categories(id, name)
+      `)
+      .in('status', REVIEWABLE_STATUSES)
+      .order('submitted_at', { ascending: true })
+      .limit(20),
   );
+
+  throwQueryError(queueError, 'QUERY_FAILED', 'Failed to load review queue');
 
   return {
     total_projects: total || 0,
@@ -745,8 +741,7 @@ export async function getCoordinatorStats(profile) {
       (counts.awaiting_members || 0) +
       (counts.under_review || 0) +
       (counts.changes_requested || 0),
-    awaiting_review:
-      (counts.submitted || 0) + (counts.under_review || 0),
+    awaiting_review: (counts.submitted || 0) + (counts.under_review || 0),
     students: students || 0,
     faculty: faculty || 0,
     recent_projects: recent || [],
@@ -761,11 +756,7 @@ export async function listCategories() {
     .eq('is_active', true)
     .order('sort_order');
 
-  throwQueryError(
-    error,
-    'QUERY_FAILED',
-    'Failed to load project categories',
-  );
+  throwQueryError(error, 'QUERY_FAILED', 'Failed to load project categories');
 
   return data || [];
 }
